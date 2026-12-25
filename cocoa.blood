@@ -190,7 +190,11 @@ priv fn emit(this: Obj, r: Record) needs { Cb } {
 priv fn done(this: Obj, kind: u8, device: Obj, attribute: u64, error: Option<Obj>) needs { Cb } {
     let data: Vec<u8> = []
     if error is .Some(e) {
-        data.push(if text_of(.Some(Cb.domain(e))) == "CBATTErrorDomain" { Cb.code(e).to_u8() } else { 0 })
+        let domain = text_of(.Some(Cb.domain(e)))
+        let code = Cb.code(e)
+        // Of the 17 codes tried over the air macOS passes on all but 0x13, "Value Not Allowed": it calls that "Peer failed to respond to
+        // ATT value indication", which cannot happen on this side of a connection.
+        data.push(if domain == "CBATTErrorDomain" { code.to_u8() } else if domain == "CBInternalErrorDomain" && code == 13 { 0x13 } else { 0 })
         let why = text_of(Cb.description(e))
         data.append_move(utf8_bytes(if why.is_empty() { "unknown error" } else { why }))
     }

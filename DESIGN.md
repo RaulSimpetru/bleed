@@ -21,9 +21,9 @@ All of [bleak](https://github.com/hbldh/bleak) 3.1.0 as one Blood package: the s
 
 ## Open
 
-- **macOS**: a connection over real radio; so far only scanning was tried there.
+- **macOS**: a lost link, `pair` and Bluetooth being turned off over real radio; so far only simulated.
 - **Windows**: `pair`, `unpair`, and Bluetooth being turned off, for want of a device to pair with.
 - **Linux**: real radio.
-- **Android**: a real phone.
+- **Android**: a lost link, `pair` and Bluetooth being turned off on a real phone, more phones, and one that is busy.
 
 bleak is MIT, © 2020 Henrik Blidh; `LICENSE-bleak` goes with the parts taken from it.

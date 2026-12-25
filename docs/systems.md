@@ -4,12 +4,12 @@
 
 | | real radio | simulated |
 |---|---|---|
-| macOS | scanning | everything |
+| macOS 27 | finding, connecting, reading, writing, refused writes, streaming, the signal and disconnecting, with a phone as the device | everything |
 | Windows 11 | everything but `pair`, `unpair`, `read_where` and Bluetooth being turned off | |
 | Linux | | everything but `read_where`, with the real BlueZ 5.82 and a virtual controller |
-| Android | nothing | Android 17's emulator, which has the real Bluetooth system and a virtual radio: connecting, reading, writing, streaming, `pair`, a lost link, and Bluetooth turned off and on. The code for Android before 13 only on desktop Java, with stand-ins for Android's classes |
+| Android 17 | the same, on one phone, with a Mac as the device | Android 17's emulator, which has the real Bluetooth system and a virtual radio: connecting, reading, writing, streaming, `pair`, a lost link, and Bluetooth turned off and on. The code for Android before 13 only on desktop Java, with stand-ins for Android's classes |
 
-- On the Android emulator packets went missing while every core was kept busy: 35 to 129 of about 2,200 per run in one session, 74 to 1,420 in another. Android's log shows it throwing away broken pieces from the virtual radio, and whatever it handed to the app reached the program. btleplug lost about as many of a faster stream there. With the emulator otherwise idle nothing was lost. Whether a busy phone loses packets is not known.
+- On the Android emulator packets went missing while every core was kept busy: 35 to 129 of about 2,200 per run in one session, 74 to 1,420 in another. Android's log shows it throwing away broken pieces from the virtual radio, and whatever it handed to the app reached the program. btleplug lost about as many of a faster stream there. With the emulator otherwise idle nothing was lost. A real phone lost none of 5,579, but it was not kept busy.
 - Missing from bleak: passive scanning, choosing between several adapters, and Linux's `AcquireNotify` and scan filters other than services.
 - On macOS every device seen stays in memory until the program ends.
 - Acting as a peripheral is missing, as in bleak.
@@ -38,7 +38,7 @@ Blood builds for Android 9 and later, on 64-bit ARM.
 
 `blood test` checks the parts without Bluetooth. The tests against devices are in the app that this library was written for, not here:
 
-- **macOS**: every call of the library, against a simulated device put in Core Bluetooth's place.
+- **macOS**: every call of the library, against a simulated device put in Core Bluetooth's place; and over real radio, with an Android phone as the device.
 - **Windows**: over real radio, with a Mac as the device.
 - **Linux**: a small Debian with the real BlueZ and a virtual controller, in a container. bleak's own integration tests pass in the same kind of machine.
-- **Android**: an app on the emulator, with a simulated device on its virtual radio; `pair`, a lost link and turning Bluetooth off were tried by hand there. The same also runs on desktop Java against stand-ins for Android's classes, which shows that the parts fit together, not what a phone does.
+- **Android**: an app on a phone, over real radio, with a Mac as the device; and on the emulator, with a simulated device on its virtual radio; `pair`, a lost link and turning Bluetooth off were tried by hand there. The same also runs on desktop Java against stand-ins for Android's classes, which shows that the parts fit together, not what a phone does.

@@ -11,7 +11,7 @@
 https://github.com/user-attachments/assets/4d4ed75e-187e-4444-9e0d-9215d9dae0db
 
 > [!WARNING]
-> **bleed is new, and so is Blood.** Only Windows has been tested over real radio. On macOS that was only scanning, and Linux and Android have only run against simulated devices, no phone yet. [What has been tried](docs/systems.md#what-has-been-tried) has the details.
+> **bleed is new, and so is Blood.** macOS, Windows and Android have been tested over real radio, each with one computer or phone. Linux has only run against a simulated device. [What has been tried](docs/systems.md#what-has-been-tried) has the details.
 
 bleed finds Bluetooth Low Energy devices, connects to them, and reads and writes their data. It does what [bleak](https://github.com/hbldh/bleak) does for Python, in [Blood](https://github.com/anomalyco/blood).
 
@@ -27,7 +27,7 @@ You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22. Run the
 
 ```sh
 blood new hello && cd hello
-blood pkg add github:RaulSimpetru/bleed@v0.6.1 --allow-ffi --caps=.Clock --caps=.Net --caps=.Env \
+blood pkg add github:RaulSimpetru/bleed@v0.6.2 --allow-ffi --caps=.Clock --caps=.Net --caps=.Env \
   $(printf -- '--allow-callback=ble_%s ' state found connected failed dropped services characteristics \
     descriptors subscribed written value signal room happened)
 ```
@@ -62,7 +62,7 @@ macOS asks once whether your terminal may use Bluetooth.
 Blood gives a package from Git nothing by default. bleed needs C functions, the clock, sockets for D-Bus, one environment variable (`DBUS_SYSTEM_BUS_ADDRESS`) and its callbacks. In `package.blood`:
 
 ```blood
-deps: [Dep { name: "bleed", source: .Git { url: "https://github.com/RaulSimpetru/bleed", tag: "v0.6.1" }, caps: [.Clock, .Net, .Env], allow_ffi: true, allow_callbacks: [
+deps: [Dep { name: "bleed", source: .Git { url: "https://github.com/RaulSimpetru/bleed", tag: "v0.6.2" }, caps: [.Clock, .Net, .Env], allow_ffi: true, allow_callbacks: [
     "ble_state", "ble_found", "ble_connected", "ble_failed", "ble_dropped", "ble_services", "ble_characteristics",
     "ble_descriptors", "ble_subscribed", "ble_written", "ble_value", "ble_signal", "ble_room", "ble_happened"] }]
 ```
@@ -139,6 +139,6 @@ fn switch_on(mut b: bleed.Ble, lamp: bleed.Device) needs { bleed.System } fails 
 
 ## Issues and license
 
-Reports from real devices help most, above all from Android phones and Linux computers. Write an [issue](https://github.com/RaulSimpetru/bleed/issues) with the system, the device and what happened.
+Reports from real devices help most, above all from Linux computers. Write an [issue](https://github.com/RaulSimpetru/bleed/issues) with the system, the device and what happened.
 
 bleed is [MIT licensed](LICENSE). Parts come from bleak, © 2020 Henrik Blidh, [also MIT](LICENSE-bleak). It is not made by the authors of Blood, bleak or btleplug.

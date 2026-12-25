@@ -1,7 +1,7 @@
 /// Bluetooth Low Energy for macOS, Windows, Linux and Android, after Python's bleak.
 Package {
     name: "bleed"
-    version: "0.6.1"
+    version: "0.6.2"
     ffi: Ffi {
         symbols: [
             "CBCentralManager", "CBUUID", "NSObject", "NSMutableArray", "NSData", "NSString", "NSUUID", "NSDictionary",

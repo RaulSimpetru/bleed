@@ -1,4 +1,4 @@
-/// Bluetooth Low Energy for macOS, Windows, Linux and Android, after Python's bleak. ../explore is a whole program that uses it.
+/// Bluetooth Low Energy for macOS, Windows, Linux and Android, after Python's bleak.
 ///
 /// Calls that ask the device something (`connect`, `read`, `write`, `subscribe`) wait for its answer. What arrives
 /// meanwhile is kept, in order, for `next`. Times are in nanoseconds, as in `std.sys.Clock`.

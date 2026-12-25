@@ -1,0 +1,57 @@
+@font-face { font-family: Title; src: url(fonts/serif.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: Mono; src: url(fonts/mono.woff2) format("woff2"); font-display: swap }
+:root { --red: #ff3a29; --deep: #b8221c; --clot: #5e100e; --stain: #1d0404; --flesh: #ffc3ae; --glow: 0 0 .03em #ff3a29aa, 0 0 .16em #ff1a1466, 0 0 .5em #c8081044; color-scheme: dark }
+* { box-sizing: border-box; margin: 0 }
+html { background: #000; scroll-behavior: smooth }
+body { color: var(--flesh); font: 16px/1.65 Mono, ui-monospace, monospace; overflow-x: hidden }
+a { color: var(--red); text-underline-offset: .25em; text-decoration-thickness: 1px }
+a:hover { background: var(--red); color: #000; text-decoration: none }
+:focus-visible { outline: 2px solid var(--flesh); outline-offset: 4px }
+header, footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 32px; padding: 20px clamp(20px, 4vw, 64px) }
+nav { display: flex; gap: 24px }
+h1, h2 { font-family: Title, "Noto Serif", serif; font-weight: 600; color: var(--red); text-shadow: var(--glow) }
+h2 { font-size: clamp(40px, 5.4vw, 84px); line-height: 1.02; letter-spacing: -.01em; text-wrap: balance; max-width: 24ch }
+code, pre { font-family: inherit }
+p { max-width: 62ch }
+
+#room { position: relative; height: max(640px, calc(100svh - 72px)); overflow: hidden; user-select: none; -webkit-user-select: none }
+#room canvas { position: absolute; inset: 0; width: 100%; height: 100% }
+h1 { position: absolute; left: 0; right: 0; top: 0; text-align: center; font-size: min(38vw, 46svh, 520px); line-height: 1; white-space: nowrap; cursor: pointer }
+h1 span, h1 b { display: inline-block; font-weight: inherit }
+h1 .old { position: absolute; opacity: 0; pointer-events: none }
+.intro h1 .new { animation: run 1s 1.45s cubic-bezier(.2, 1.35, .4, 1) backwards } .intro h1 .new + .new { animation-delay: 1.6s }
+.intro h1 .old { opacity: 1; animation: fall .95s .95s cubic-bezier(.6, 0, 1, .7) forwards } .intro h1 .old + .old { animation-delay: 1.08s; --tip: 34deg }
+@keyframes run { from { transform: translateY(-130%) } }
+@keyframes fall { 20% { transform: rotate(calc(var(--tip, -24deg) / 5)) } to { transform: translateY(100svh) rotate(var(--tip, -24deg)); opacity: 1 } }
+
+.device { position: absolute; left: 0; top: 0; width: 132px; margin: -30px 0 0 -66px; padding: 0; border: 0; background: none; color: var(--red); font: 14px/1.35 Mono, monospace; text-align: center; cursor: grab; touch-action: none }
+.device:active { cursor: grabbing }
+.device svg { display: block; width: 60px; height: 60px; margin: 0 auto 6px; padding: 6px; border-radius: 50%; background: #000; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; box-shadow: 0 0 0 2px var(--deep) }
+.device:hover svg { box-shadow: 0 0 0 2px var(--flesh) }
+.device strong { display: block; font-weight: inherit } .device span { display: block; height: 2.7em; white-space: pre-line; color: var(--flesh) }
+.device .fill { stroke: var(--deep) }
+.device.linked svg { background: var(--stain); box-shadow: 0 0 0 3px var(--red), 0 0 24px #ff1a1477 } .device.linked .fill { stroke: var(--flesh) }
+.device.on .bulb { fill: var(--flesh) } .device.on svg { box-shadow: 0 0 0 3px var(--red), 0 0 70px 12px #ff6a4a99 }
+#console { position: absolute; left: clamp(20px, 4vw, 64px); bottom: 24px; width: 36vw; font-size: 14px; pointer-events: none }
+#console pre { height: 8.25em; overflow: hidden; white-space: pre-wrap; display: flex; flex-direction: column; justify-content: flex-end; margin: 8px 0 }
+#console pre div { color: var(--deep) } #console pre div:last-child, #console pre div.call { color: var(--red) }
+.note { color: #c9594a; font-size: 13px }
+
+section:not(#room) { padding: clamp(72px, 11vw, 160px) clamp(20px, 4vw, 64px) 0; max-width: 1440px; margin: 0 auto }
+section > h2 + * { margin-top: 32px } section > p + * , section > * + p { margin-top: 24px }
+.split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 32px 64px; align-items: end } .split p { margin-top: 20px }
+.code { overflow-x: auto; padding: 28px; background: var(--stain); color: var(--red); font-size: 15px; line-height: 1.75; border-radius: 2px }
+mark { background: var(--red); color: #000; padding: 1px 3px }
+video { display: block; width: 100%; height: auto; background: #000 }
+.scroll { overflow-x: auto } table { border-collapse: collapse; width: 100%; min-width: 560px; text-align: left } th { color: var(--red); font-weight: inherit } th, td { padding: 14px 24px 14px 0; vertical-align: top; border-bottom: 2px solid var(--stain) } td code { color: var(--red) }
+[role=tablist] { display: flex; flex-wrap: wrap; gap: 8px }
+[role=tab], .copy button { font: inherit; padding: 6px 14px; border: 0; border-radius: 2px; background: var(--stain); color: var(--red); cursor: pointer } [role=tab]:hover, .copy button:hover { background: var(--clot); color: var(--flesh) } [role=tab][aria-selected=true] { background: var(--red); color: #000 }
+#bars > p { color: var(--flesh); font-size: 16px; margin-top: 24px }
+.race { display: grid; grid-template-columns: 9ch 1fr; gap: 6px 16px; margin-top: 28px; align-items: center } .race h3 { grid-column: 1 / -1; font: inherit; color: var(--flesh) }
+.race i { display: flex; align-items: center; gap: 14px; font-style: normal; color: var(--red); white-space: nowrap } .race i::before { content: ""; height: 26px; width: calc((100% - 13ch) * var(--part)); background: var(--red); border-radius: 0 13px 13px 0; box-shadow: 0 0 22px #ff1a1455; transform-origin: left; animation: flow calc(var(--part) * 1.3s) linear backwards }
+.race .them { color: #d9483a } .race .them::before { background: var(--deep); box-shadow: none }
+@keyframes flow { from { transform: scaleX(0) } }
+.copy { position: relative } .copy button { position: absolute; right: 12px; top: 12px; background: var(--clot); color: var(--flesh) }
+footer { margin-top: clamp(96px, 13vw, 200px); padding-bottom: 40px; font-size: 14px }
+@media (max-width: 760px) { .split { grid-template-columns: minmax(0, 1fr) } #room { height: 800px } #console { width: calc(100% - 40px); font-size: 13px } #console pre { height: 9.9em } h1 { font-size: 37vw } .code { padding: 20px; font-size: 13px } .device { font-size: 13px; width: 108px; margin-left: -54px } .copy .code { padding-top: 60px } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } .race i::before { animation: none } }

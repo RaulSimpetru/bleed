@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>bleed</title><style>body{margin:0;background:#000}canvas{width:100vw}</style><canvas width="1920" height="1080"></canvas>
+<script type="module">
+// Without ?frames it plays in the browser; with it, it paints those frames and hands them to render.ts.
+import { draw, fonts, LENGTH } from './film.js'
+await fonts()
+const canvas = document.querySelector('canvas'), to = canvas.getContext('2d'), q = new URLSearchParams(location.search)
+if (q.has('worker')) {
+  for (;;) {
+    const n = await (await fetch('/next')).text(); if (n === '') break
+    draw(to, n / 60); const picture = await new Promise(r => canvas.toBlob(r, 'image/jpeg', .98))
+    await fetch('/frame/' + n, { method: 'POST', body: picture })
+  }
+} else { const start = performance.now(); (function next() { draw(to, q.has('t') ? +q.get('t') : (performance.now() - start) / 1000 % LENGTH); requestAnimationFrame(next) })() }
+</script>

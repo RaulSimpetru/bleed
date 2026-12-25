@@ -1,0 +1,205 @@
+/// The Android half of bleed.blood. Android calls back only Java classes, so java/blood/bleed/Ble.java asks Android, and puts
+/// what comes back into a pipe as records; android.c calls it. To Blood, Android is a Linux: [[Ble]]'s `droid` tells.
+namespace bleed
+
+@target(os: "linux")
+pub extern service Droid {
+    fn here() -> i32 = "ble_android_here"
+    fn call(what: i32, device: u64, attribute: u64, on: i32, @ptr data: [u8], n: u64, @ptr mut out: [u8], room: u64) -> i64 = "ble_android_call"
+    fn pipe(mut fds: PipeFds, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn close(fd: i32) -> i32 = "close"
+    fn read_pipe(fd: i32, @ptr mut to: [u8], n: u64) -> i64 fails { std.os.Errno } = "read"
+}
+
+// What is asked for with a record's kind is answered with that record; these two have kinds of their own.
+const PACKETS: u8 = 'T'
+const BONDED: u8 = 'B'
+
+const WHOLE: u64 = 1024 // no answer is longer: a value has at most 512 bytes
+
+/// Asks Ble.java for something and answers what it says at once.
+priv fn droid(what: u8, d: Device, attribute: u64, on: bool, data: [u8]) -> Vec<u8> needs { Droid } fails { BleError } {
+    let out = std.Vec.zeroed_u8(WHOLE)
+    let n = Droid.call(what.to_i32(), d.key, attribute, if on { 1 } else { 0 }, data, data.len(), mut out, WHOLE)
+    if n < 1 { fail .Failed("Bluetooth on Android needs an app with the class blood.bleed.Ble") }
+    let rest = out[1..n.to_u64()].to_vec()
+    match out[0] {
+        0 => rest
+        3 => fail .NotAllowed(.User)
+        4 => fail .Off
+        _ => fail .Failed(std.text.from_utf8_lossy(rest))
+    }
+}
+
+/// The same for what cannot fail while Bluetooth is open; [] if it did.
+priv fn told(what: u8, d: Device) -> Vec<u8> needs { Droid } { droid(what, d, 0, false, []) catch { _ => { let none: Vec<u8> = []; none } } }
+
+const NEVER_BLOCKS: i32 = 0x80800 // O_NONBLOCK | O_CLOEXEC
+
+/// Answers the descriptor that the records come from.
+pub fn droid_open() -> i32 needs { Droid } fails { BleError } {
+    let fds = PipeFds { read: 0, write: 0 }
+    let _ = Droid.pipe(mut fds, NEVER_BLOCKS) catch { e => fail .Failed("pipe: $e") }
+    try {
+        match droid(STATE, NOBODY, fds.write.to_u64(), false, [])?[0] {
+            POWERED_ON => fds.read
+            4 => fail .Off
+            _ => fail .NoAdapter
+        }
+    } catch { e => {
+        let _ = Droid.close(fds.read)
+        let _ = Droid.close(fds.write)
+        fail e
+    } }
+}
+
+/// Whether a scan could not start: Android says so only later, and about no device.
+pub fn Record.no_scan(r: Record) -> bool { r.kind == FAILED && r.device == 0 }
+
+pub fn Ble.droid_scan(b: Ble) needs { Droid } fails { BleError } {
+    let filter = std.bytes.Bytes.new()
+    for s in b.only { filter.push_str(s) }
+    let _ = droid(FOUND, NOBODY, 0, false, filter.view_of())?
+}
+
+pub fn droid_stop_scan() needs { Droid } { let _ = told('f', NOBODY) }
+
+pub fn droid_name(d: Device) -> str needs { Droid } { std.text.from_utf8_lossy(told('n', d)) }
+
+pub fn droid_connected(d: Device) -> bool needs { Droid } { told('c', d) == [1] }
+
+pub fn droid_mtu(d: Device) -> u64 needs { Droid } {
+    let r = told('t', d)
+    if r.len() == 2 { std.bytes.load_u16_le(r, 0).to_u64() } else { 23 }
+}
+
+/// The sections of an advertisement as it goes over the air, [length][type][bytes], for [[parse_sections]].
+priv fn sections(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 1 < raw.len() && raw[at] != 0 {
+        let end = std.num.min(at + 1 + raw[at].to_u64(), raw.len())
+        out.push_byte(raw[at + 1])
+        part(mut out, raw[at + 2..end])
+        at = end
+    }
+    out.view_of().to_vec()
+}
+
+pub fn droid_advertisement(r: Record) -> Advertisement {
+    let ad = parse_sections(sections(r.data))
+    ad.device = Device { key: r.device }
+    ad.rssi = if r.status == UNKNOWN_SIGNAL { .None } else { .Some(r.status.to_i64() - 128) }
+    ad
+}
+
+/// Connects, asks for the largest packets and looks up what the device has. Android can only look up everything.
+pub fn Ble.droid_connect(mut b: Ble, d: Device, only: Vec<str>, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let _ = droid(CONNECTED, d, 0, false, [])?
+    let _ = b.answer(CONNECTED, d, 0, until)?
+    let _ = droid(PACKETS, d, 0, false, [])?
+    let _ = b.reply(PACKETS, d, 0, until)? // a device that refuses keeps the small ones
+    let _ = droid(SERVICES, d, 0, false, [])?
+    let l = droid_link(d, b.answer(SERVICES, d, 0, until)?, only)
+    b.links.insert(d.key, l)
+}
+
+/// Reads the list that Ble.java makes in onServicesDiscovered.
+priv fn droid_link(d: Device, data: [u8], only: [str]) -> Link {
+    let l = Link.new()
+    let services: Vec<Service> = []
+    let wanted = false
+    for i in 0..data.len() / 31 {
+        let v = data[31 * i..31 * i + 31]
+        let handle = std.bytes.load_u16_le(v, 1).to_u64()
+        let key = std.bytes.load_u64_le(v, 7)
+        let id = long_uuid(v[15..])
+        if v[0] == 's' {
+            wanted = only.is_empty() || only.any(|o| o == id)
+            if wanted { services.push(Service { uuid: id, handle, characteristics: [], denied: false }) }
+            continue
+        }
+        if !wanted { continue }
+        l.names.insert(key, Name { uuid: id.clone(), handle })
+        let s = services.len() - 1
+        if v[0] == 'c' {
+            let service = services[s].uuid.clone()
+            services[s].characteristics.push(Characteristic { uuid: id, handle, service, properties: std.bytes.load_u32_le(v, 3).to_u64(), descriptors: [], device: d, key })
+        } else {
+            let c = services[s].characteristics.len() - 1
+            services[s].characteristics[c].descriptors.push(Descriptor { uuid: id, handle, device: d, key })
+        }
+    }
+    l.services = services
+    l
+}
+
+/// Lets go of the device, also of one that is still connecting.
+pub fn Ble.droid_disconnect(mut b: Ble, d: Device) needs { Native, std.sys.Poll, std.sys.Clock } {
+    if told('D', d) != [1] { return }
+    let until = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        let r = b.record(until) catch { BleError.Interrupted => continue, _ => break } // interrupted only once
+        let .Some(record) = r else { break }
+        if record.device == d.key && record.kind == DROPPED { return }
+        b.waiting.push(record)
+    }
+    let _ = told('d', d)
+}
+
+/// Asks for something about a connected device's attribute; the answer is a record of this kind.
+pub fn droid_ask(kind: u8, d: Device, key: u64, on: bool, data: [u8]) needs { Droid } fails { BleError } { let _ = droid(kind, d, key, on, data)? }
+
+/// Every write is answered on Android, also an unconfirmed one: once there is room for the next.
+pub fn Ble.droid_write(mut b: Ble, d: Device, key: u64, bytes: [u8], confirmed: bool, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    droid_ask(WRITTEN, d, key, confirmed, bytes)?
+    let _ = b.answer(WRITTEN, d, key, until)?
+}
+
+pub fn Ble.droid_set_notify(mut b: Ble, c: Characteristic, on: bool, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if !c.can(NOTIFY) && !c.can(INDICATE) { fail .Unsupported("the characteristic does not notify") }
+    droid_ask(SUBSCRIBED, c.device, c.key, on, [])?
+    let _ = b.answer(SUBSCRIBED, c.device, c.key, until)?
+}
+
+pub fn droid_cached(c: Characteristic) -> Option<Vec<u8>> needs { Droid } fails { BleError } {
+    let r = droid('v', c.device, c.key, false, [])?
+    if r.is_empty() { .None } else { .Some(r[1..].to_vec()) }
+}
+
+/// Android may ask its user whether to pair.
+pub fn Ble.droid_pair(mut b: Ble, d: Device, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let _ = droid(BONDED, d, 0, false, [])?
+    let _ = b.answer(BONDED, d, 0, until)?
+}
+
+test "an advertisement as Android gives it, with zeros behind it" {
+    let ad = droid_advertisement(Record { kind: FOUND, device: 5, attribute: 0, status: 73, data: [2, 1, 6, 3, 3, 0x0f, 0x18, 3, 9, 'H', 'i', 0, 0, 0] })
+    assert ad.name == "Hi" && ad.services == [uuid("180F")] && ad.rssi == .Some(-55) && ad.device.key == 5
+    assert droid_advertisement(Record { kind: FOUND, device: 5, attribute: 0, status: 255, data: [9, 9, 'c', 'u', 't'] }).name == "cut"
+}
+
+priv fn listed(kind: u8, handle: u16, properties: u32, key: u64, short: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(kind)
+    b.push_u16_le(handle)
+    b.push_u32_le(properties)
+    b.push_u64_le(key)
+    b.push_bytes([0, 0, 0x18, short, 0, 0, 0x10, 0, 0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb])
+    b.view_of().to_vec()
+}
+
+test "what a device has, as Ble.java lists it" {
+    let all = listed('s', 1, 0, 0, 0x0f)
+    all.append_move(listed('c', 3, 18, 0x1_0000_0003, 1))
+    all.append_move(listed('d', 4, 0, 0x1_0001_0003, 2))
+    all.append_move(listed('s', 9, 0, 0, 0x0a))
+    all.append_move(listed('c', 11, 2, 0x1_0000_000b, 3))
+    let l = droid_link(Device { key: 7 }, all, [])
+    assert l.services.len() == 2 && l.names.len() == 3
+    let c = l.services[0].characteristics[0].clone()
+    assert c.uuid == uuid("1801") && c.handle == 3 && c.can(READ) && c.can(NOTIFY) && !c.can(WRITE) && c.service == uuid("180F")
+    assert c.descriptors[0].uuid == uuid("1802") && c.descriptors[0].key == 0x1_0001_0003
+    let some = droid_link(Device { key: 7 }, all, [uuid("180A")])
+    assert some.services.len() == 1 && some.services[0].characteristics[0].handle == 11 && some.names.len() == 1
+}

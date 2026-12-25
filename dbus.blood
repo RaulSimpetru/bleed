@@ -1,0 +1,262 @@
+/// As much of D-Bus as BlueZ needs: writing calls, and reading what comes back. Messages have passed the bus daemon,
+/// which checks their form, and are in this machine's byte order, so neither is checked again.
+namespace bleed
+
+/// A D-Bus value. Numbers and booleans are `Num`, structures are lists, and a variant is what it holds.
+pub enum Value { Num(i64), Text(str), Bytes(Vec<u8>), List(Vec<Value>), Dict(Vec<(Value, Value)>) }
+
+pub fn Value.num(v: Value) -> i64 { match v { .Num(n) => n, _ => 0 } }
+pub fn Value.text(v: Value) -> str { match v { .Text(s) => s.clone(), _ => "" } }
+pub fn Value.bytes(v: Value) -> Vec<u8> { match v { .Bytes(b) => b.clone(), _ => [] } }
+pub fn Value.list(v: Value) -> Vec<Value> { match v { .List(l) => l.clone(), _ => [] } }
+pub fn Value.pairs(v: Value) -> Vec<(Value, Value)> { match v { .Dict(d) => d.clone(), _ => [] } }
+
+pub const CALL: u8 = 1
+pub const RETURN: u8 = 2
+pub const ERROR: u8 = 3
+pub const SIGNAL_MESSAGE: u8 = 4
+
+pub struct Message { kind: u8, serial: u32, reply_to: u32, sender: str, path: str, member: str, error: str, body: Vec<Value> }
+
+priv fn aligned(at: u64, to: u64) -> u64 { (at + to - 1) / to * to }
+
+priv fn alignment(kind: u8) -> u64 {
+    match kind { 'y' => 1, 'g' => 1, 'v' => 1, 'n' => 2, 'q' => 2, 'x' => 8, 't' => 8, 'd' => 8, '(' => 8, '{' => 8, _ => 4 }
+}
+
+/// Where the one type that starts at `s` ends.
+priv fn after_type(sig: [u8], s: u64) -> u64 {
+    if sig[s] == 'a' { return after_type(sig, s + 1) }
+    if sig[s] != '(' && sig[s] != '{' { return s + 1 }
+    let at = s + 1
+    while sig[at] != ')' && sig[at] != '}' { at = after_type(sig, at) }
+    at + 1
+}
+
+/// Reads the value of the type at `s`, and moves both on.
+priv fn read_value(sig: [u8], mut s: u64, b: [u8], mut at: u64) -> Value {
+    let kind = sig[s]
+    let end = after_type(sig, s)
+    at = aligned(at, alignment(kind))
+    let from = at
+    let inner = s + 1
+    s = end
+    match kind {
+        'y' => { at += 1; .Num(b[from].to_i64()) }
+        'n' => { at += 2; .Num(std.bytes.load_i16_le(b, from).to_i64()) }
+        'q' => { at += 2; .Num(std.bytes.load_u16_le(b, from).to_i64()) }
+        'i' => { at += 4; .Num(std.bytes.load_i32_le(b, from).to_i64()) }
+        'x' => { at += 8; .Num(std.bytes.load_i64_le(b, from)) }
+        't' => { at += 8; .Num(std.bytes.load_i64_le(b, from)) }
+        'd' => { at += 8; .Num(0) } // BlueZ has none
+        'v' => {
+            let own = b[from + 1..from + 1 + b[from].to_u64()]
+            at += own.len() + 2
+            let first: u64 = 0
+            read_value(own, mut first, b, mut at)
+        }
+        '(' => {
+            let out: Vec<Value> = []
+            while inner < end - 1 { out.push(read_value(sig, mut inner, b, mut at)) }
+            .List(out)
+        }
+        'g' => { let n = b[from].to_u64(); at += n + 2; .Text(std.text.from_utf8_lossy(b[from + 1..from + 1 + n])) }
+        'a' => {
+            let n = std.bytes.load_u32_le(b, from).to_u64()
+            at = aligned(from + 4, alignment(sig[inner]))
+            let stop = at + n
+            if sig[inner] == 'y' { let v = b[at..stop].to_vec(); at = stop; return .Bytes(v) }
+            if sig[inner] == '{' {
+                let out: Vec<(Value, Value)> = []
+                while at < stop {
+                    at = aligned(at, 8)
+                    let i = inner + 1
+                    let key = read_value(sig, mut i, b, mut at)
+                    out.push((key, read_value(sig, mut i, b, mut at)))
+                }
+                return .Dict(out)
+            }
+            let out: Vec<Value> = []
+            while at < stop { let i = inner; out.push(read_value(sig, mut i, b, mut at)) }
+            .List(out)
+        }
+        _ => { // u, b, h; s, o
+            let n = std.bytes.load_u32_le(b, from).to_u64()
+            if kind != 's' && kind != 'o' { at += 4; return .Num(n.to_i64()) }
+            at += n + 5
+            .Text(std.text.from_utf8_lossy(b[from + 4..from + 4 + n]))
+        }
+    }
+}
+
+/// Takes the first whole message off `rx`.
+pub fn Message.take(mut rx: std.bytes.Bytes) -> Option<Message> {
+    if rx.len() < 16 { return .None }
+    let b = rx.view_of()
+    let start = aligned(16 + std.bytes.load_u32_le(b, 12).to_u64(), 8)
+    let end = start + std.bytes.load_u32_le(b, 4).to_u64()
+    if b.len() < end { return .None }
+    let m = Message { kind: b[1], serial: std.bytes.load_u32_le(b, 8), reply_to: 0, sender: "", path: "", member: "", error: "", body: [] }
+    let signature = ""
+    let s: u64 = 0
+    let at: u64 = 12
+    let fields = std.bytes.of_str("a(yv)")
+    for f in read_value(fields.view_of(), mut s, b, mut at).list() {
+        let pair = f.list()
+        match pair[0].num() {
+            1 => m.path = pair[1].text()
+            3 => m.member = pair[1].text()
+            4 => m.error = pair[1].text()
+            5 => m.reply_to = pair[1].num().to_u32()
+            7 => m.sender = pair[1].text()
+            8 => signature = pair[1].text()
+            _ => {}
+        }
+    }
+    let sig = std.bytes.of_str(signature)
+    let types = sig.view_of()
+    let body = b[start..end]
+    let next: u64 = 0
+    let from: u64 = 0
+    while next < types.len() { m.body.push(read_value(types, mut next, body, mut from)) }
+    rx.consume(end)
+    .Some(m)
+}
+
+pub fn pad(mut to: std.bytes.Bytes, n: u64) { while to.len() % n != 0 { to.push_byte(0) } }
+
+pub fn put_text(mut to: std.bytes.Bytes, text: str) {
+    pad(mut to, 4)
+    to.push_u32_le(text.len().to_u32())
+    to.push_str(text)
+    to.push_byte(0)
+}
+
+/// `items` start where `align` puts them, so they are aligned in themselves.
+pub fn put_array(mut to: std.bytes.Bytes, align: u64, items: [u8]) {
+    pad(mut to, 4)
+    to.push_u32_le(items.len().to_u32())
+    pad(mut to, align)
+    to.push_bytes(items)
+}
+
+pub fn put_signature(mut to: std.bytes.Bytes, signature: str) {
+    to.push_byte(signature.len().to_u8())
+    to.push_str(signature)
+    to.push_byte(0)
+}
+
+/// One entry of an a{sv}, whose value follows.
+pub fn put_key(mut to: std.bytes.Bytes, key: str, signature: str) {
+    pad(mut to, 8)
+    put_text(mut to, key)
+    put_signature(mut to, signature)
+}
+
+/// A method call.
+pub fn call_message(serial: u32, to: str, path: str, interface: str, member: str, signature: str, body: [u8]) -> std.bytes.Bytes {
+    let fields = std.bytes.Bytes.new()
+    for (code, kind, text) in [(1u8, "o", path.clone()), (2u8, "s", interface.clone()), (3u8, "s", member.clone()), (6u8, "s", to.clone())] {
+        pad(mut fields, 8)
+        fields.push_byte(code)
+        put_signature(mut fields, kind)
+        put_text(mut fields, text)
+    }
+    if !signature.is_empty() {
+        pad(mut fields, 8)
+        fields.push_byte(8)
+        put_signature(mut fields, "g")
+        put_signature(mut fields, signature)
+    }
+    whole(CALL, serial, fields.view_of(), body)
+}
+
+/// The answer to a call: nothing, or the error with that name.
+pub fn reply_message(serial: u32, to: str, reply_to: u32, error: str) -> std.bytes.Bytes {
+    let fields = std.bytes.Bytes.new()
+    fields.push_byte(5)
+    put_signature(mut fields, "u")
+    pad(mut fields, 4)
+    fields.push_u32_le(reply_to)
+    for (code, text) in [(6u8, to.clone()), (4u8, error.clone())] {
+        if text.is_empty() { continue }
+        pad(mut fields, 8)
+        fields.push_byte(code)
+        put_signature(mut fields, "s")
+        put_text(mut fields, text)
+    }
+    whole(if error.is_empty() { RETURN } else { ERROR }, serial, fields.view_of(), [])
+}
+
+priv fn whole(kind: u8, serial: u32, fields: [u8], body: [u8]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(['l', kind, 0, 1]) // little endian; no flags, version 1
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(serial)
+    put_array(mut m, 8, fields)
+    pad(mut m, 8)
+    m.push_bytes(body)
+    m
+}
+
+/// Hexadecimal text as bytes, for the tests.
+priv fn hex(lines: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for l in lines { let _ = out.push_hex_decoded(l) ?? 0 }
+    out.view_of().to_vec()
+}
+
+// The expected bytes are from dbus-fast 5.2.0, which bleak uses.
+test "calls, byte for byte" {
+    let options = std.bytes.Bytes.new()
+    put_key(mut options, "type", "s")
+    put_text(mut options, "request")
+    let body = std.bytes.Bytes.new()
+    put_array(mut body, 1, [1, 2, 3])
+    put_array(mut body, 8, options.view_of())
+    let m = call_message(7, "org.bluez", "/a/dev/char0029", "org.bluez.GattCharacteristic1", "WriteValue", "aya{sv}", body.view_of())
+    assert m.view_of().to_vec() == hex(["6c01000128000000070000007d00000001016f000f0000002f612f6465762f636861723030323900020173001d0000006f72672e626c", "75657a2e47617474436861726163746572697374696331000000030173000a000000577269746556616c756500000000000006017300", "090000006f72672e626c75657a0000000000000008016700076179617b73767d00000000030000000102030018000000000000000400", "00007479706500017300070000007265717565737400"])
+
+    let ids = std.bytes.Bytes.new()
+    put_text(mut ids, "180f")
+    put_text(mut ids, "180a")
+    let filter = std.bytes.Bytes.new()
+    put_key(mut filter, "Transport", "s")
+    put_text(mut filter, "le")
+    put_key(mut filter, "DuplicateData", "b")
+    pad(mut filter, 4)
+    filter.push_u32_le(0)
+    put_key(mut filter, "UUIDs", "as")
+    put_array(mut filter, 4, ids.view_of())
+    let all = std.bytes.Bytes.new()
+    put_array(mut all, 8, filter.view_of())
+    let f = call_message(8, "org.bluez", "/org/bluez/hci0", "org.bluez.Adapter1", "SetDiscoveryFilter", "a{sv}", all.view_of())
+    assert f.view_of().to_vec() == hex(["6c01000171000000080000007b00000001016f000f0000002f6f72672f626c75657a2f686369300002017300120000006f72672e626c", "75657a2e41646170746572310000000000000301730012000000536574446973636f7665727946696c74657200000000000006017300", "090000006f72672e626c75657a000000000000000801670005617b73767d0000000000006900000000000000090000005472616e7370", "6f727400017300000000020000006c650000000000000d0000004475706c696361746544617461000162000000000000000000000000", "0500000055554944730002617300000015000000040000003138306600000000040000003138306100"])
+}
+
+test "a signal with everything BlueZ sends, however the bytes arrive" {
+    let sent = hex(["6c040001f8000000090000008600000001016f00250000002f6f72672f626c75657a2f686369302f6465765f46305f46315f46325f46", "335f46345f4635000000020173001f0000006f72672e667265656465736b746f702e444275732e50726f706572746965730003017300", "1100000050726f706572746965734368616e67656400000000000000080167000873617b73767d6173000000110000006f72672e626c", "75657a2e44657669636531000000c800000000000000040000005253534900016e00c9ff0000100000004d616e756661637475726572", "446174610005617b71767d000e0000004c00026179000000020000000708000005000000555549447300026173000000090000000400", "0000313830660000000009000000436f6e6e6563746564000162000000000100000004000000536574730009617b6f617b73767d7d00", "38000000020000002f78000028000000000000000400000052616e6b0001790003000000010000005400017400000000000000000500", "0000000000000c000000070000005478506f77657200"])
+    let rx = std.bytes.Bytes.new()
+    for i in 0..sent.len() - 1 { rx.push_byte(sent[i]) }
+    assert Message.take(mut rx) is .None
+    rx.push_byte(sent[sent.len() - 1])
+    rx.push_byte(108) // the next message's start stays
+    let .Some(m) = Message.take(mut rx) else { assert false; return }
+    assert rx.len() == 1 && m.kind == SIGNAL_MESSAGE && m.serial == 9 && m.member == "PropertiesChanged" && m.path == "/org/bluez/hci0/dev_F0_F1_F2_F3_F4_F5"
+    assert m.body.len() == 3 && m.body[0].text() == "org.bluez.Device1" && m.body[2].list()[0].text() == "TxPower"
+    let p = m.body[1].pairs()
+    assert p.len() == 5 && p[0].0.text() == "RSSI" && p[0].1.num() == -55
+    assert p[1].1.pairs()[0].0.num() == 0x4c && p[1].1.pairs()[0].1.bytes() == [7, 8]
+    assert p[2].1.list()[0].text() == "180f" && p[3].1.num() == 1
+    let inner = p[4].1.pairs()[0]
+    assert inner.0.text() == "/x" && inner.1.pairs()[0].1.num() == 3 && inner.1.pairs()[1].1.num() == 5
+}
+
+test "an answer to a call can be read back" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(reply_message(3, ":1.5", 77, "").view_of())
+    rx.push_bytes(reply_message(4, ":1.5", 78, "org.bluez.Error.Rejected").view_of())
+    let .Some(yes) = Message.take(mut rx) else { assert false; return }
+    let .Some(no) = Message.take(mut rx) else { assert false; return }
+    assert yes.kind == RETURN && yes.reply_to == 77 && yes.error == "" && no.kind == ERROR && no.reply_to == 78 && no.error == "org.bluez.Error.Rejected"
+}

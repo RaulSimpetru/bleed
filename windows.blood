@@ -1,0 +1,653 @@
+/// The WinRT half of bleed.blood: the calls, and the callback, which Windows runs on threads of its own. It puts
+/// one record into a queue, so everything else happens on the caller's thread.
+/// A WinRT object is a u64 here. Every one that a call answers is ours, and is released with [[drop]].
+namespace bleed
+
+/// WinRT: `main` provides it, and [[Ble]] uses it.
+@target(os: "windows")
+pub extern service Win {
+    fn call(o: u64, slot: u32, n: u32, a: u64, b: u64, mut out: u64) -> i32 = "ble_win_call"
+    fn query(o: u64, slot: u32, n: u32, @ptr id: [u8], b: u64, mut out: u64) -> i32 = "ble_win_call"
+    fn call_uuid(o: u64, slot: u32, n: u32, a: u64, b: u64, @ptr mut out: [u8]) -> i32 = "ble_win_call"
+    fn handler(@ptr id: [u8], to: u64, kind: u64, device: u64, attribute: u64, call: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>) -> u64 = "ble_win_handler"
+    @c_symbol("ble_happened") fn on_happened() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>
+
+    fn init(threads: i32) -> i32 = "RoInitialize"
+    fn activate(name: u64, mut out: u64) -> i32 = "RoActivateInstance"
+    fn factory(name: u64, @ptr id: [u8], mut out: u64) -> i32 = "RoGetActivationFactory"
+    fn new_string(@ptr text: [u16], n: u32, mut out: u64) -> i32 = "WindowsCreateString"
+    fn delete_string(s: u64) -> i32 = "WindowsDeleteString"
+    fn string_at(s: u64, mut n: u32) -> u64 = "WindowsGetStringRawBuffer"
+    fn copy_text(@ptr mut to: [u16], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn queue() -> u64 = "ble_win_queue"
+    fn put(queue: u64, @ptr bytes: [u8], n: u64) = "ble_win_put"
+    fn take(queue: u64, @ptr mut bytes: [u8], room: u64, ms: u32) -> u64 = "ble_win_take"
+    fn wake(queue: u64, wake: u64, woken: u64) = "ble_win_wake"
+}
+
+/// What [[Ble]] keeps on Windows.
+pub struct Windows {
+    queue: u64 // where the callbacks put their records
+    wake: u64 // two connected sockets, for a program that polls: one byte is written here
+    woken: u64 // and can be read here while the queue is not empty
+    radio: u64
+    watcher: u64 // the running scan, or 0
+    watching: u64 // its handler's token
+    heard: Map<u64, Heard> // by device
+}
+
+/// Windows reports a device's advertisement and its scan response one by one.
+pub struct Heard { ad: Vec<u8>, response: Vec<u8> }
+
+/// The objects behind a connection.
+pub struct WinLink { device: u64, session: u64, watching: u64, services: Vec<u64>, listening: Map<u64, u64> }
+
+pub const OBJECT: u8 = 'O' // a finished operation; data: the object it answers, or 0
+pub const ASKED: u8 = 'Q' // Windows asks whether to pair; never a record
+// Statuses of a failed step, besides 1.
+pub const UNREACHABLE: u8 = 2
+pub const DENIED: u8 = 4
+
+const UNCACHED: u64 = 1
+const SCAN_RESPONSE: u64 = 4
+const ACTIVE: u64 = 1
+
+// --- Calling WinRT ----------------------------------------------------------------------------------------------------
+
+const CLOSED: i64 = 0x8000_0013 // RO_E_CLOSED: Windows closes the objects of a device whose link is lost
+
+priv fn failure(code: i64) -> BleError {
+    if (code & 0xffff_ffff) == CLOSED { return .Disconnected("") }
+    let out = std.bytes.of_str("Windows error 0x")
+    out.push_hex((code & 0xffff_ffff).to_u64(), 8, .Lower)
+    .Failed(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn worked(code: i32) fails { BleError } { if code < 0 { fail failure(code.to_i64()) } }
+
+pub fn drop(o: u64) needs { Win } { if o != 0 { let none: u64 = 0; let _ = Win.call(o, 2, 0, 0, 0, mut none) } }
+
+/// The object as the interface `m` is in.
+priv fn face(o: u64, id: [u8]) -> u64 needs { Win } fails { BleError } {
+    if o == 0 { fail .Failed("Windows gave no object") }
+    let out: u64 = 0
+    worked(Win.query(o, 0, 1, id, 0, mut out))?
+    out
+}
+
+/// Calls a method with `n` arguments; answers its result, a number or an object.
+pub fn call(o: u64, m: Method, n: u32, a: u64, b: u64) -> u64 needs { Win } fails { BleError } {
+    let f = face(o, m.id)?
+    defer drop(f)
+    let out: u64 = 0
+    worked(Win.call(f, m.slot, n, a, b, mut out))?
+    out
+}
+
+pub fn get(o: u64, m: Method) -> u64 needs { Win } fails { BleError } { call(o, m, 0, 0, 0)? }
+
+priv fn get_uuid(o: u64, m: Method) -> str needs { Win } fails { BleError } {
+    let f = face(o, m.id)?
+    defer drop(f)
+    let out = std.Vec.zeroed_u8(16)
+    worked(Win.call_uuid(f, m.slot, 0, 0, 0, mut out))?
+    // A Windows GUID has its first three parts the other way round.
+    long_uuid([out[3], out[2], out[1], out[0], out[5], out[4], out[7], out[6], out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15]])
+}
+
+/// The text of a UUID's 16 bytes, in the order they are written.
+pub fn long_uuid(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_hex(b[i].to_u64(), 2, .Lower)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The items of a WinRT list, each ours to release.
+priv fn list(o: u64) -> Vec<u64> needs { Win } fails { BleError } {
+    defer drop(o)
+    let n: u64 = 0
+    worked(Win.call(o, 7, 0, 0, 0, mut n))?
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let item: u64 = 0
+        worked(Win.call(o, 6, 1, i, 0, mut item))?
+        out.push(item)
+    }
+    out
+}
+
+/// A WinRT string, for the caller to delete.
+priv fn string(text: str) -> u64 needs { Win } {
+    let units = std.sys.utf8_to_utf16_nul(text)
+    let out: u64 = 0
+    let _ = Win.new_string(units, units.len().to_u32() - 1, mut out)
+    out
+}
+
+/// Takes the text out of a WinRT string and deletes it.
+priv fn taken(s: u64) -> str needs { Win } {
+    let n: u32 = 0
+    let from = Win.string_at(s, mut n)
+    let units: Vec<u16> = []
+    for _ in 0..n { units.push(0) }
+    if n > 0 { let _ = Win.copy_text(mut units, from, n.to_u64() * 2) }
+    let _ = Win.delete_string(s)
+    std.sys.utf16_slice_to_utf8(units) ?? ""
+}
+
+/// Calls a method of the class itself.
+priv fn call_class(name: str, m: Method, n: u32, a: u64, b: u64) -> u64 needs { Win } fails { BleError } {
+    let s = string(name)
+    let f: u64 = 0
+    let code = Win.factory(s, m.id, mut f)
+    let _ = Win.delete_string(s)
+    worked(code)?
+    defer drop(f)
+    call(f, m, n, a, b)?
+}
+
+/// Where a WinRT buffer's bytes are (IBufferByteAccess).
+priv fn place(buffer: u64) -> u64 needs { Win } fails { BleError } {
+    let f = face(buffer, [0xef, 0x0f, 0x5a, 0x90, 0x53, 0xbc, 0xdf, 0x11, 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda])?
+    defer drop(f)
+    let out: u64 = 0
+    worked(Win.call(f, 3, 0, 0, 0, mut out))?
+    out
+}
+
+/// Takes the bytes out of a WinRT buffer and releases it.
+priv fn contents(buffer: u64) -> Vec<u8> needs { Win } fails { BleError } {
+    if buffer == 0 { return [] }
+    defer drop(buffer)
+    let n = get(buffer, BUFFER_LENGTH)?
+    let out = std.Vec.zeroed_u8(n)
+    if n > 0 { let _ = Win.copy_out(mut out, place(buffer)?, n) }
+    out
+}
+
+priv fn buffer_of(bytes: [u8]) -> u64 needs { Win } fails { BleError } {
+    let out = call_class("Windows.Storage.Streams.Buffer", BUFFER_CREATE, 1, bytes.len(), 0)?
+    if bytes.len() > 0 { let _ = Win.copy_in(place(out)?, bytes, bytes.len()) }
+    let _ = call(out, BUFFER_SET_LENGTH, 1, bytes.len(), 0)?
+    out
+}
+
+/// Has every `m` event of `o` reported as `kind`; answers the token that ends it.
+priv fn Ble.on(b: Ble, o: u64, m: Method, event: [u8; 16], kind: u8, d: Device, attribute: u64) -> u64 needs { Win } fails { BleError } {
+    let h = Win.handler(event, b.win.queue, kind.to_u64(), d.key, attribute, Win.on_happened())
+    defer drop(h)
+    call(o, m, 1, h, 0)?
+}
+
+/// Has the end of a running operation reported as `kind`.
+priv fn Ble.when_done(b: Ble, operation: u64, done: [u8; 16], kind: u8, d: Device, attribute: u64) needs { Win } fails { BleError } {
+    defer drop(operation)
+    let h = Win.handler(done, b.win.queue, kind.to_u64(), d.key, attribute, Win.on_happened())
+    defer drop(h)
+    let none: u64 = 0
+    worked(Win.call(operation, 6, 1, h, 0, mut none))?
+}
+
+/// Waits for an operation and answers its object, or 0.
+priv fn Ble.finish(mut b: Ble, operation: u64, done: [u8; 16], d: Device, until: u64) -> u64 needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.when_done(operation, done, OBJECT, d, operation)?
+    std.bytes.load_u64_le(b.answer(OBJECT, d, operation, until)?, 0)
+}
+
+// --- The callback, on Windows' threads --------------------------------------------------------------------------------
+
+/// `a` is the event's sender and `b` its arguments, or `a` is a finished operation and `b` how it ended.
+@target(os: "windows")
+@c_fn("ble_happened")
+priv fn happened(to: u64, kind: u64, device: u64, attribute: u64, a: u64, b: u64) needs { Win } {
+    let r = Record { kind: kind.to_u8(), device, attribute, status: 0, data: [] }
+    let send = try { r.fill(a, b)? } catch { e => {
+        r.status = 1
+        r.data = [0]
+        r.data.append_move(utf8_bytes(e.text()))
+        r.kind != FOUND && r.kind != VALUE && r.kind != ASKED
+    } }
+    if !send { return }
+    let bytes = std.bytes.Bytes.new()
+    r.write(mut bytes)
+    Win.put(to, bytes.view_of(), bytes.len())
+}
+
+/// Fills in what happened. False when there is nothing to report.
+priv fn Record.fill(mut r: Record, a: u64, b: u64) -> bool needs { Win } fails { BleError } {
+    match r.kind {
+        FOUND => {
+            r.device = get(b, FOUND_ADDRESS)? | ((get(b, FOUND_ADDRESS_TYPE)? + 1) << 48)
+            r.attribute = get(b, FOUND_TYPE)?
+            r.status = (std.num.clamp(signed(get(b, FOUND_SIGNAL)?), -128, 127) + 128).to_u8()
+            let ad = get(b, FOUND_AD)?
+            defer drop(ad)
+            let sections = std.bytes.Bytes.new()
+            for s in list(get(ad, AD_SECTIONS)?)? {
+                defer drop(s)
+                let data = contents(get(s, SECTION_DATA)?)?
+                sections.push_byte(get(s, SECTION_TYPE)?.to_u8())
+                part(mut sections, data)
+            }
+            r.data = sections.view_of().to_vec()
+        }
+        VALUE => r.data = contents(get(b, CHANGED_VALUE)?)?
+        STATE => r.status = if get(a, RADIO_STATE)? == 1 { POWERED_ON } else { 4 }
+        CONNECTED => if get(b, SESSION_NEW_STATUS)? != ACTIVE { r.kind = DROPPED }
+        ASKED => {
+            let _ = get(b, ASKED_ACCEPT)?
+            return false
+        }
+        _ => {
+            if (b & 0xffff_ffff) != 1 { fail failure((get(a, ASYNC_ERROR)? & 0xffff_ffff).to_i64()) }
+            let result: u64 = 0
+            worked(Win.call(a, 8, 0, 0, 0, mut result))?
+            if r.kind == OBJECT {
+                r.data = number_bytes(result)
+                return true
+            }
+            defer drop(result)
+            match r.kind {
+                SERVICES => if r.said(result, SERVICES_STATUS, SERVICES_ERROR)? { r.data = numbers(list(get(result, SERVICES_LIST)?)?) }
+                CHARACTERISTICS => if r.said(result, CHARACTERISTICS_STATUS, CHARACTERISTICS_ERROR)? { r.data = numbers(list(get(result, CHARACTERISTICS_LIST)?)?) }
+                DESCRIPTORS => if r.said(result, DESCRIPTORS_STATUS, DESCRIPTORS_ERROR)? { r.data = numbers(list(get(result, DESCRIPTORS_LIST)?)?) }
+                ANSWER => if r.said(result, READ_STATUS, READ_ERROR)? { r.data = contents(get(result, READ_VALUE)?)? }
+                _ => { let _ = r.said(result, WRITE_STATUS, WRITE_ERROR)? }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the device did it; else the record says why not.
+priv fn Record.said(mut r: Record, result: u64, status: Method, error: Method) -> bool needs { Win } fails { BleError } {
+    let got = get(result, status)?
+    if got == 0 { return true }
+    r.status = got.to_u8() + 1
+    let code: u64 = 0
+    if got == 2 {
+        let boxed = get(result, error)?
+        defer drop(boxed)
+        if boxed != 0 { worked(Win.call(boxed, 6, 0, 0, 0, mut code))? }
+    }
+    r.data = [code.to_u8()]
+    r.data.append_move(utf8_bytes(match got { 1 => "the device is unreachable", 3 => "Windows denies access", _ => "the device refused" }))
+    false
+}
+
+/// A 16-bit number that WinRT answered, with its sign.
+priv fn signed(n: u64) -> i64 { let low = (n & 0xffff).to_i64(); if low >= 0x8000 { low - 0x10000 } else { low } }
+
+priv fn number_bytes(n: u64) -> Vec<u8> { numbers([n]) }
+
+priv fn numbers(all: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in all { out.push_u64_le(n) }
+    out.view_of().to_vec()
+}
+
+priv fn objects(data: [u8]) -> Vec<u64> { [std.bytes.load_u64_le(data, 8 * i) for i in 0..data.len() / 8] }
+
+// --- What Ble does on Windows -----------------------------------------------------------------------------------------
+
+/// Two connected sockets: one to read, one to write. Blood's poller takes nothing but its own sockets on Windows.
+pub fn sockets() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let w = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+    let r = std.sys.Net.accept(l) catch { e => { std.sys.Net.close_quiet(move w); fail e } }
+    (r, w)
+}
+
+priv const NOBODY: Device = Device { key: 0 }
+
+pub fn Ble.win_start(mut b: Ble, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let _ = Win.init(1) // fails harmlessly when the program chose otherwise already
+    let adapter = b.finish(call_class("Windows.Devices.Bluetooth.BluetoothAdapter", ADAPTER_DEFAULT, 0, 0, 0)?, ADAPTER_DONE, NOBODY, until)?
+    if adapter == 0 { fail .NoAdapter }
+    defer drop(adapter)
+    if (get(adapter, ADAPTER_CENTRAL)? & 0xff) == 0 { fail .NoAdapter }
+    b.win.radio = b.finish(get(adapter, ADAPTER_RADIO)?, RADIO_DONE, NOBODY, until)?
+    if b.win.radio == 0 { fail .NoAdapter }
+    let _ = b.on(b.win.radio, RADIO_ON_CHANGE, RADIO_EVENT, STATE, NOBODY, 0)?
+    if get(b.win.radio, RADIO_STATE)? != 1 { fail .Off }
+}
+
+pub fn Ble.win_scan(mut b: Ble) needs { Win } fails { BleError } {
+    b.win_stop_scan()
+    b.win.heard = Map.new()
+    let name = string("Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher")
+    let code = Win.activate(name, mut b.win.watcher)
+    let _ = Win.delete_string(name)
+    worked(code)?
+    let w = b.win.watcher
+    let _ = call(w, WATCHER_MODE, 1, 1, 0)? // asks devices for their scan response
+    let _ = call(w, WATCHER_EXTENDED, 1, 1, 0) catch { _ => 0 } // not on old Windows versions
+    b.win.watching = b.on(w, WATCHER_ON_FOUND, FOUND_EVENT, FOUND, NOBODY, 0)?
+    let _ = get(w, WATCHER_START)?
+}
+
+pub fn Ble.win_stop_scan(mut b: Ble) needs { Win } {
+    let w = b.win.watcher
+    if w == 0 { return }
+    b.win.watcher = 0
+    let _ = call(w, WATCHER_OFF_FOUND, 1, b.win.watching, 0) catch { _ => 0 }
+    let _ = get(w, WATCHER_STOP) catch { _ => 0 }
+    drop(w)
+}
+
+/// Everything heard from the device so far, newest last.
+pub fn Ble.win_advertisement(mut b: Ble, r: Record) -> Advertisement {
+    if !b.win.heard.contains(r.device) { b.win.heard.insert(r.device, Heard { ad: [], response: [] }) }
+    let all: Vec<u8> = []
+    let _ = b.win.heard.modify(r.device, |mut h| {
+        if r.attribute == SCAN_RESPONSE { h.response = r.data.clone() } else { h.ad = r.data.clone() }
+        all = h.ad.clone()
+        all.append_move(h.response.clone())
+    })
+    let ad = parse_sections(all)
+    ad.device = Device { key: r.device }
+    ad.rssi = if r.status == 1 { .None } else { .Some(r.status.to_i64() - 128) } // -127: out of range
+    ad
+}
+
+/// Reads the sections an advertisement is made of, each [type][length u16][bytes].
+pub fn parse_sections(data: [u8]) -> Advertisement {
+    let ad = Advertisement { device: NOBODY, name: "", rssi: .None, power: .None, services: [], company: .None, manufacturer: [], service_data: [] }
+    let at: u64 = 0
+    while at + 3 <= data.len() {
+        let kind = data[at]
+        let n = std.bytes.load_u16_le(data, at + 1).to_u64()
+        let v = data[at + 3..at + 3 + n]
+        at += 3 + n
+        match kind {
+            0x08 | 0x09 => ad.name = std.text.from_utf8_lossy(v)
+            0x0a => if n > 0 { ad.power = .Some(if v[0] > 127 { v[0].to_i64() - 256 } else { v[0].to_i64() }) }
+            0xff => if n >= 2 { ad.company = .Some(std.bytes.load_u16_le(v, 0)); ad.manufacturer = v[2..].to_vec() }
+            0x02 | 0x03 => for i in 0..n / 2 { ad.services.push(radio_uuid(v[2 * i..2 * i + 2])) }
+            0x04 | 0x05 => for i in 0..n / 4 { ad.services.push(radio_uuid(v[4 * i..4 * i + 4])) }
+            0x06 | 0x07 => for i in 0..n / 16 { ad.services.push(radio_uuid(v[16 * i..16 * i + 16])) }
+            0x16 => if n >= 2 { ad.service_data.push(ServiceData { uuid: radio_uuid(v[0..2]), data: v[2..].to_vec() }) }
+            0x20 => if n >= 4 { ad.service_data.push(ServiceData { uuid: radio_uuid(v[0..4]), data: v[4..].to_vec() }) }
+            0x21 => if n >= 16 { ad.service_data.push(ServiceData { uuid: radio_uuid(v[0..16]), data: v[16..].to_vec() }) }
+            _ => ()
+        }
+    }
+    ad
+}
+
+/// The text of a UUID as it goes over the air: last byte first, 2, 4 or 16 bytes.
+priv fn radio_uuid(v: [u8]) -> str {
+    let b: Vec<u8> = [0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb]
+    let end: u64 = if v.len() == 16 { 16 } else { 4 }
+    for i in 0..v.len() { b[end - 1 - i] = v[i] }
+    long_uuid(b)
+}
+
+/// "AA:BB:CC:DD:EE:FF"
+pub fn address_text(key: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..6u64 {
+        if i > 0 { out.push_byte(':') }
+        out.push_hex((key >> (40 - 8 * i)) & 0xff, 2, .Upper)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// As connected, or as advertised.
+pub fn Ble.win_name(b: Ble, d: Device) -> str needs { Win } {
+    if b.links.get_view(d.key) is .Some(l) {
+        let name = get(l.win.device, DEVICE_NAME) catch { _ => 0 }
+        if name != 0 { return taken(name) }
+    }
+    match b.win.heard.get_view(d.key) { .Some(h) => h.name(), .None => "" }
+}
+
+priv fn Heard.name(h: Heard) -> str {
+    let all = h.ad.clone()
+    all.append_move(h.response.clone())
+    parse_sections(all).name
+}
+
+/// The device with this address: as the scan found it, or with an address whose type (public or random) is not known.
+/// "AA:BB:CC:DD:EE:FF" as a number.
+pub fn address_of(id: str) -> u64 fails { BleError } {
+    let hex = std.bytes.of_str(id)
+    let v = hex.view_of()
+    if v.len() != 17 { fail .Failed("\"$id\" is not a Bluetooth address") }
+    let digits = std.bytes.Bytes.new()
+    for i in 0..17u64 {
+        if i % 3 != 2 { digits.push_byte(v[i]) } else if v[i] != ':' && v[i] != '-' { fail .Failed("\"$id\" is not a Bluetooth address") }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let _ = bytes.push_hex_decoded(digits.to_str() ?? "") catch { _ => fail .Failed("\"$id\" is not a Bluetooth address") }
+    let address: u64 = 0
+    for b in bytes.view_of() { address = address * 256 + b.to_u64() }
+    address
+}
+
+pub fn Ble.win_device(b: Ble, id: str) -> Device fails { BleError } {
+    let address = address_of(id)?
+    for key in b.win.heard.keys() { if (key & 0xffff_ffff_ffff) == address { return Device { key } } }
+    Device { key: address }
+}
+
+/// Windows' object for the device, to be released.
+priv fn Ble.win_object(mut b: Ble, d: Device, until: u64) -> u64 needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let address = d.key & 0xffff_ffff_ffff
+    let class = "Windows.Devices.Bluetooth.BluetoothLEDevice"
+    let o = b.finish(
+        if d.key == address { call_class(class, DEVICE_FROM, 1, address, 0)? } else { call_class(class, DEVICE_FROM_TYPED, 2, address, (d.key >> 48) - 1)? }
+        DEVICE_DONE, d, until
+    )?
+    if o == 0 { fail .NotFound("device ${address_text(d.key)}: scan for it first") }
+    o
+}
+
+/// Connects and looks up the services in `only`, or all. Windows has no call to connect: it does so when a program
+/// keeps a session with the device and asks it something.
+pub fn Ble.win_connect(mut b: Ble, d: Device, only: Vec<str>, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let device = b.win_object(d, until)?
+    let l = Link.new()
+    l.win.device = device
+    b.links.insert(d.key, l) // from here on `disconnect` cleans up
+    let id = get(device, DEVICE_ID)?
+    defer drop(id)
+    let session = b.finish(call_class("Windows.Devices.Bluetooth.GenericAttributeProfile.GattSession", SESSION_FROM, 1, id, 0)?, SESSION_DONE, d, until)?
+    let _ = b.links.modify(d.key, |mut l| { l.win.session = session })
+    if (get(session, SESSION_CAN_MAINTAIN)? & 0xff) == 0 { fail .Failed("Windows cannot keep a connection to this device") }
+    let watching = b.on(session, SESSION_ON_CHANGE, SESSION_EVENT, CONNECTED, d, 0)?
+    let _ = b.links.modify(d.key, |mut l| { l.win.watching = watching })
+    let _ = call(session, SESSION_MAINTAIN, 1, 1, 0)?
+
+    let services: Vec<Service> = []
+    let names: Map<u64, Name> = Map.new()
+    let patience = std.num.min(std.sys.Clock.now() + 12_000_000_000, until) // Windows took 10 to 11 s
+    for s in b.win_children(device, DEVICE_SERVICES, SERVICES_DONE, SERVICES, d, until, until)? ?? [] {
+        let _ = b.links.modify(d.key, |mut l| { l.win.services.push(s) })
+        let service = Service { uuid: get_uuid(s, SERVICE_UUID)?, handle: get(s, SERVICE_HANDLE)? & 0xffff, characteristics: [], denied: false }
+        if only.len() > 0 && !only.contains(service.uuid) { continue }
+        let found = b.win_children(s, SERVICE_CHILDREN, CHARACTERISTICS_DONE, CHARACTERISTICS, d, until, if service.uuid == uuid("1812") || service.uuid == uuid("181E") { 0 } else { patience })?
+        service.denied = found is .None
+        for c in found ?? [] {
+            let item = Characteristic {
+                uuid: get_uuid(c, CHAR_UUID)?, handle: get(c, CHAR_HANDLE)? & 0xffff, service: service.uuid.clone()
+                properties: get(c, CHAR_PROPERTIES)?, descriptors: [], device: d, key: c
+            }
+            names.insert(c, Name { uuid: item.uuid.clone(), handle: item.handle })
+            for x in b.win_children(c, CHAR_CHILDREN, DESCRIPTORS_DONE, DESCRIPTORS, d, until, patience)? ?? [] {
+                let desc = Descriptor { uuid: get_uuid(x, DESC_UUID)?, handle: get(x, DESC_HANDLE)? & 0xffff, device: d, key: x }
+                names.insert(x, Name { uuid: desc.uuid.clone(), handle: desc.handle })
+                item.descriptors.push(desc)
+            }
+            service.characteristics.push(item)
+        }
+        services.push(service)
+    }
+    if get(session, SESSION_STATUS)? != ACTIVE { let _ = b.answer(CONNECTED, d, 0, until)? }
+    let _ = b.links.modify(d.key, |mut l| { l.services = services.clone(); l.names = names.clone() })
+}
+
+/// What a device, a service or a characteristic has. Windows often says "unreachable" while it still connects, so ask
+/// again every second. It denies access to what it keeps to itself, such as a keyboard's keys (1812), and for some
+/// seconds to what a program that ended without `disconnect` had open: None when it still does at `patience`.
+priv fn Ble.win_children(mut b: Ble, o: u64, m: Method, done: [u8; 16], kind: u8, d: Device, until: u64, patience: u64) -> Option<Vec<u64>> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    loop {
+        b.when_done(call(o, m, 1, UNCACHED, 0)?, done, kind, d, o)?
+        let r = b.reply(kind, d, o, until)?
+        if r.status == 0 { return .Some(objects(r.data)) }
+        if r.status == DENIED && std.sys.Clock.now() >= patience { return .None }
+        if r.status != UNREACHABLE && r.status != DENIED { fail reason(r) }
+        let pause = std.num.min(std.sys.Clock.now() + 1_000_000_000, until)
+        while b.record(pause)? is .Some(other) { b.keep(move other)? }
+        if std.sys.Clock.now() >= until { fail .TimedOut }
+    }
+}
+
+pub fn Ble.win_disconnect(mut b: Ble, d: Device) needs { Native, std.sys.Poll, std.sys.Clock } {
+    let .Some(l) = b.links.get_view(d.key) else { return }
+    let services = l.win.services.clone()
+    if services.len() > 0 {
+        // As bleak does: closing a service at once sometimes hangs.
+        std.sys.Clock.sleep(std.time.millis(100))
+        for s in services { let _ = get(s, CLOSE) catch { _ => 0 } }
+    }
+    let _ = b.links.modify(d.key, |mut l| { l.win.quiet() })
+    // What the handlers had still sent must not pass for the next connection's.
+    loop {
+        let r = b.record(0) catch { BleError.Interrupted => continue, _ => break }
+        let .Some(record) = r else { break }
+        b.waiting.push(record)
+    }
+}
+
+/// Ends the link's events and its hold on the device.
+priv fn WinLink.quiet(mut l: WinLink) needs { Win } {
+    for c in l.listening.keys() { let _ = call(c, CHAR_OFF_VALUE, 1, l.listening.lookup(c) ?? 0, 0) catch { _ => 0 } }
+    l.listening = Map.new()
+    if l.session != 0 {
+        let _ = call(l.session, SESSION_OFF_CHANGE, 1, l.watching, 0) catch { _ => 0 }
+        let _ = get(l.session, CLOSE) catch { _ => 0 }
+        drop(l.session)
+        l.session = 0
+    }
+    if l.device != 0 {
+        let _ = get(l.device, CLOSE) catch { _ => 0 }
+        drop(l.device)
+        l.device = 0
+    }
+}
+
+/// Releases everything of an ended link.
+pub fn Link.win_release(mut l: Link) needs { Win } {
+    l.win.quiet()
+    for key in l.names.keys() { drop(key) }
+    for s in l.win.services { drop(s) }
+}
+
+pub fn WinLink.active(l: WinLink) -> bool needs { Win } { l.session != 0 && (get(l.session, SESSION_STATUS) catch { _ => 0 }) == ACTIVE }
+
+pub fn Ble.win_read(b: Ble, d: Device, key: u64, descriptor: bool, cached: bool) needs { Win } fails { BleError } {
+    let operation = call(key, if descriptor { DESC_READ } else { CHAR_READ }, 1, if cached { 0 } else { UNCACHED }, 0)?
+    b.when_done(operation, READ_DONE, ANSWER, d, key)?
+}
+
+pub fn Ble.win_write(b: Ble, d: Device, key: u64, descriptor: bool, bytes: [u8], confirmed: bool) needs { Win } fails { BleError } {
+    let buffer = buffer_of(bytes)?
+    defer drop(buffer)
+    let operation = if descriptor { call(key, DESC_WRITE, 1, buffer, 0)? } else { call(key, CHAR_WRITE, 2, buffer, if confirmed { 0 } else { 1 })? }
+    b.when_done(operation, WRITE_DONE, WRITTEN, d, key)?
+}
+
+pub fn Ble.win_set_notify(mut b: Ble, c: Characteristic, on: bool, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if on {
+        if !c.can(NOTIFY) && !c.can(INDICATE) { fail .Unsupported("the characteristic does not notify") }
+        let token = b.on(c.key, CHAR_ON_VALUE, VALUE_EVENT, VALUE, c.device, c.key)?
+        b.win_unhear(c)
+        let _ = b.links.modify(c.device.key, |mut l| { l.win.listening.insert(c.key, token) })
+    }
+    b.when_done(call(c.key, CHAR_NOTIFY, 1, if !on { 0 } else if c.can(NOTIFY) { 1 } else { 2 }, 0)?, WRITE_DONE, SUBSCRIBED, c.device, c.key)?
+    let _ = b.answer(SUBSCRIBED, c.device, c.key, until) catch { e => { if on { b.win_unhear(c) }; fail e } }
+    if !on { b.win_unhear(c) }
+}
+
+/// Ends a characteristic's events.
+priv fn Ble.win_unhear(mut b: Ble, c: Characteristic) needs { Win } {
+    let token: Option<u64> = .None
+    let _ = b.links.modify(c.device.key, |mut l| { token = l.win.listening.remove(c.key) })
+    if token is .Some(t) { let _ = call(c.key, CHAR_OFF_VALUE, 1, t, 0) catch { _ => 0 } }
+}
+
+/// What Windows knows about pairing with the device, fresh.
+priv fn Ble.win_pairing(mut b: Ble, d: Device, until: u64) -> u64 needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let device = b.win_object(d, until)?
+    defer { let _ = get(device, CLOSE) catch { _ => 0 }; drop(device) }
+    let known = get(device, DEVICE_INFORMATION)?
+    defer drop(known)
+    let id = get(known, INFORMATION_ID)?
+    defer { let _ = Win.delete_string(id) }
+    let started = call_class("Windows.Devices.Enumeration.DeviceInformation", INFORMATION_FROM, 1, id, 0)?
+    let fresh = b.finish(started, INFORMATION_DONE, d, until)?
+    defer drop(fresh)
+    get(fresh, INFORMATION_PAIRING)?
+}
+
+/// Pairs without a code ("just works"), with the strongest protection the device has.
+pub fn Ble.win_pair(mut b: Ble, d: Device, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let pairing = b.win_pairing(d, until)?
+    defer drop(pairing)
+    if (get(pairing, PAIRING_IS_PAIRED)? & 0xff) != 0 { return }
+    if (get(pairing, PAIRING_CAN_PAIR)? & 0xff) == 0 { fail .Unsupported("the device does not pair") }
+    let custom = get(pairing, PAIRING_CUSTOM)?
+    defer drop(custom)
+    let _ = b.on(custom, CUSTOM_ON_ASKED, ASKED_EVENT, ASKED, d, 0)? // ends with `custom`
+    for level in [3u64, 2, 0] { // encrypted and authenticated, encrypted, whatever Windows chooses
+        let result = b.finish(call(custom, CUSTOM_PAIR, 2, 1, level)?, PAIR_DONE, d, until)?
+        defer drop(result)
+        match get(result, PAIR_STATUS)? {
+            0 | 3 => return // paired, or paired already
+            11 => continue // the device has no protection of this level
+            status => fail .Failed("Windows could not pair: status $status")
+        }
+    }
+    fail .Failed("Windows could not pair: the device has no protection that Windows accepts")
+}
+
+pub fn Ble.win_unpair(mut b: Ble, d: Device, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let pairing = b.win_pairing(d, until)?
+    defer drop(pairing)
+    let result = b.finish(get(pairing, PAIRING_UNPAIR)?, UNPAIR_DONE, d, until)?
+    defer drop(result)
+    let status = get(result, UNPAIR_STATUS)?
+    if status > 1 { fail .Failed("Windows could not unpair: status $status") } // 0: unpaired, 1: was not paired
+}
+
+test "an advertisement's sections as Windows gives them" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0x07)
+    part(mut raw, [0x8f, 0xe5, 0xb3, 0xd5, 0x2e, 0x7f, 0xa9, 0x84, 0x53, 0x4d, 0x43, 0x56, 0x00, 0xd0, 0x00, 0xb1])
+    raw.push_byte(0x09)
+    part(mut raw, std.bytes.of_str("blood").view_of())
+    raw.push_byte(0x0a)
+    part(mut raw, [0xfc])
+    raw.push_byte(0xff)
+    part(mut raw, [0x4c, 0x00, 7])
+    raw.push_byte(0x16)
+    part(mut raw, [0x0f, 0x18, 87])
+    let ad = parse_sections(raw.view_of())
+    assert ad.services == ["b100d000-5643-4d53-84a9-7f2ed5b3e58f"]
+    assert ad.name == "blood" && ad.power == .Some(-4) && ad.company == .Some(0x4c) && ad.manufacturer == [7]
+    assert ad.service_data[0].uuid == uuid("180F") && ad.service_data[0].data == [87]
+}
+
+test "a Bluetooth address as text" { assert address_text(0x2_aabb_ccdd_eeff) == "AA:BB:CC:DD:EE:FF" }
+
+test "a closed object means the link was lost, all else keeps its code" {
+    assert failure(-2147483629) is .Disconnected(_)
+    assert failure(-2147467259).text().contains("0x80004005")
+}

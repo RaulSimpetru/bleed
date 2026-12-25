@@ -1,0 +1,609 @@
+/// The BlueZ half of bleed.blood: it speaks D-Bus over a socket, without C. What BlueZ says is turned into records where
+/// it is read. BlueZ tells of every object it has (adapters, devices, attributes), and `objects` is a copy of that.
+///
+/// As in bleak, each device gets a bus connection of its own for calls, because BlueZ would turn a program's old
+/// notifications on again at the next connection. Everything BlueZ tells arrives on the first one, `Ble.pipe`.
+namespace bleed
+
+@target(os: "linux")
+pub extern service Lx {
+    fn send(fd: i32, @ptr from: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn recv(fd: i32, @ptr mut to: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+const NO_SIGNAL: i32 = 0x4000
+const DONT_WAIT: i32 = 0x40
+
+const BLUEZ: str = "org.bluez"
+const ADAPTER: str = "org.bluez.Adapter1"
+const DEVICE: str = "org.bluez.Device1"
+const GATT_SERVICE: str = "org.bluez.GattService1"
+const GATT_CHARACTERISTIC: str = "org.bluez.GattCharacteristic1"
+const GATT_DESCRIPTOR: str = "org.bluez.GattDescriptor1"
+const AGENTS: str = "org.bluez.AgentManager1"
+const AGENT: str = "/blood/bleed/agent"
+const IN_PROGRESS: str = "org.bluez.Error.InProgress"
+
+// Records that only this file uses.
+const REPLY: u8 = 'Q' // to a call that is not about a connected device; attribute: which
+const GONE: u8 = 'G' // the answer to Disconnect
+const PACKET: u8 = 1 // the packet size; answered as a REPLY
+const IGNORED: u8 = 0 // a call whose answer does not matter
+
+/// What [[Ble]] keeps on Linux.
+pub struct Bluez {
+    address: str // the bus's socket
+    adapter: str // its path
+    objects: Map<str, Object> // by path
+    paths: Map<u64, str> // of connected devices' attributes, by key
+    buses: Map<i32, Bus> // by descriptor
+    scanning: bool
+    count: u64 // of calls and connections, so that none passes for another
+}
+
+pub fn Bluez.new(move address: str) -> Bluez {
+    Bluez { address, adapter: "", objects: Map.new(), paths: Map.new(), buses: Map.new(), scanning: false, count: 0 }
+}
+
+struct Object { interface: str, properties: Map<str, Value> }
+
+struct Bus { open: bool, rx: std.bytes.Bytes, serial: u32, asked: Map<u32, Asked> }
+
+@derive(Copy)
+struct Asked { kind: u8, device: u64, attribute: u64 }
+
+// --- The bus ---------------------------------------------------------------------------------------------------------
+
+/// The socket's path in an address such as "unix:path=/run/dbus/system_bus_socket,guid=…;tcp:…".
+pub fn socket_path(address: str) -> str fails { BleError } {
+    for one in std.text.split(address, ";") {
+        let all = one.clone()
+        if !all.starts_with("unix:") { continue }
+        for part in std.text.split(all[5..].clone(), ",") { let p = part.clone(); if p.starts_with("path=") { return p[5..].clone() } }
+    }
+    fail .Unsupported("DBUS_SYSTEM_BUS_ADDRESS has no unix:path=")
+}
+
+/// Connects to the bus and logs in as the user the kernel says we are. The daemon answers in the order we ask, so there
+/// is no need to wait for each step.
+pub fn lin_open(path: str) -> i32 needs { Lx, std.sys.Unix } fails { BleError } {
+    let fd = std.os.into_raw(std.sys.Unix.connect(path) catch { e => fail .Failed("no D-Bus at $path: $e") })
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0)
+    hello.push_str("AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")
+    hello.push_bytes(call_message(1, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", []).view_of())
+    send_all(fd, hello.view_of()) catch { e => { let _ = Lx.close(fd); fail e } }
+    fd
+}
+
+priv fn send_all(fd: i32, bytes: [u8]) needs { Lx } fails { BleError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let rest = bytes[at..]
+        at += (Lx.send(fd, rest, rest.len(), NO_SIGNAL) catch { e => { if e.code == std.os.EINTR { continue }; fail .Failed("the D-Bus connection ended: $e") } }).to_u64()
+    }
+}
+
+/// From here on `record` reads this connection too.
+pub fn Ble.lin_add(mut b: Ble, fd: i32) { b.lin.buses.insert(fd, Bus { open: false, rx: std.bytes.Bytes.new(), serial: 1, asked: Map.new() }) }
+
+/// Calls BlueZ; the answer becomes a record as `what` says.
+priv fn Ble.ask(mut b: Ble, bus: i32, path: str, interface: str, member: str, signature: str, body: [u8], what: Asked) needs { Lx } fails { BleError } {
+    b.ask_of(BLUEZ, bus, path, interface, member, signature, body, what)?
+}
+
+priv fn Ble.ask_of(mut b: Ble, to: str, bus: i32, path: str, interface: str, member: str, signature: str, body: [u8], what: Asked) needs { Lx } fails { BleError } {
+    let serial: u32 = 0
+    let _ = b.lin.buses.modify(bus, |mut x| { x.serial += 1; serial = x.serial; x.asked.insert(serial, what) })
+    if serial == 0 { fail .Disconnected("the device is not connected") }
+    send_all(bus, call_message(serial, to, path, interface, member, signature, body).view_of())?
+}
+
+/// Calls BlueZ about something other than a connected device's attributes, and waits.
+priv fn Ble.lin_call(mut b: Ble, bus: i32, path: str, interface: str, member: str, signature: str, body: [u8], until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.lin.count += 1
+    let n = b.lin.count
+    b.ask(bus, path, interface, member, signature, body, Asked { kind: REPLY, device: 0, attribute: n })?
+    let _ = b.answer(REPLY, NOBODY, n, until)?
+}
+
+/// Reads what has arrived on one connection and turns it into records.
+pub fn Ble.lin_read(mut b: Ble, fd: i32) needs { Lx, std.sys.Poll } fails { BleError } {
+    let .Some(bus) = b.lin.buses.remove(fd) else { return }
+    let n: i64 = -1
+    let room = b.buffer.len()
+    n = Lx.recv(fd, mut b.buffer, room, DONT_WAIT) catch { _ => -1 } // "try again", or an error after which it reads 0
+    if n > 0 { bus.rx.push_bytes(b.buffer[0..n.to_u64()]) }
+    while !bus.open {
+        let .Some(line) = login_line(mut bus.rx) else { break }
+        if line.starts_with("OK") { bus.open = true } else if line.starts_with("REJECTED") { fail .NotAllowed(.System) }
+    }
+    let came: Vec<(Message, Option<Asked>)> = []
+    while bus.open && Message.take(mut bus.rx) is .Some(m) {
+        let asked: Option<Asked> = if m.kind == SIGNAL_MESSAGE || m.kind == CALL { .None } else { bus.asked.remove(m.reply_to) }
+        came.push((m, asked))
+    }
+    b.lin.buses.insert(fd, bus)
+    for (m, asked) in came { if m.kind == CALL { b.lin_agree(fd, m)? } else { b.lin_message(m, asked) } }
+    if n == 0 {
+        std.sys.Poll.deregister(mut b.poll, fd) ?? ()
+        if fd == b.pipe { b.emit(STATE, 0, 0, 4, []) }
+    }
+}
+
+priv fn login_line(mut rx: std.bytes.Bytes) -> Option<str> {
+    let v = rx.view_of()
+    let .Some(end) = v.find_index(|c| c == '\n') else { return .None }
+    let line = std.text.from_utf8_lossy(v[0..end])
+    rx.consume(end + 1)
+    .Some(line)
+}
+
+priv fn Ble.emit(mut b: Ble, kind: u8, device: u64, attribute: u64, status: u8, move data: Vec<u8>) { Record { kind, device, attribute, status, data }.write(mut b.rx) }
+
+priv fn Ble.lin_message(mut b: Ble, m: Message, asked: Option<Asked>) {
+    if asked is .Some(a) {
+        if a.kind == IGNORED { return }
+        let why = if m.body.is_empty() { "" } else { m.body[0].text() }
+        if a.kind == PACKET {
+            if m.kind == RETURN && !m.body.is_empty() { let _ = b.links.modify(a.device, |mut l| { l.mtu = m.body[0].num().to_u64() }) }
+            return b.emit(REPLY, NOBODY.key, a.attribute, 0, []) // BlueZ before 5.62 cannot say
+        }
+        if m.kind == ERROR { return b.emit(a.kind, a.device, a.attribute, 1, error_data(a.kind, m.error, why)) }
+        if a.kind == REPLY && a.attribute == 0 { for (path, all) in m.body[0].pairs() { b.lin_added(path.text(), all) } }
+        return b.emit(a.kind, a.device, a.attribute, 0, if m.body.is_empty() { [] } else { m.body[0].bytes() })
+    }
+    if m.kind != SIGNAL_MESSAGE { return }
+    match m.member {
+        "PropertiesChanged" => b.lin_changed(m.path, m.body[0].text(), m.body[1], m.body[2].list())
+        "InterfacesAdded" => {
+            let path = m.body[0].text()
+            b.lin_added(path, m.body[1])
+            if m.body[1].pairs().any(|p| p.0.text() == DEVICE) { b.lin_found(path) }
+        }
+        "InterfacesRemoved" => {
+            let path = m.body[0].text()
+            let .Some(o) = b.lin.objects.get_view(path) else { return }
+            if !m.body[1].list().any(|i| i.text() == o.interface) { return }
+            let _ = b.lin.objects.remove(path)
+            if path == b.lin.adapter { b.emit(STATE, 0, 0, 2, []) }
+            if path == b.lin_path(b.key_of(path)) { b.emit(DROPPED, b.key_of(path), 0, 0, []) }
+        }
+        "NameOwnerChanged" => if m.body[2].text().is_empty() { // bluetoothd ended
+            for key in b.links.keys() { b.emit(DROPPED, key, 0, 0, []) }
+            b.lin.objects = Map.new()
+            b.lin.scanning = false
+            b.emit(STATE, 0, 0, 4, [])
+        }
+        _ => {}
+    }
+}
+
+priv fn Ble.lin_added(mut b: Ble, path: str, interfaces: Value) {
+    for (name, properties) in interfaces.pairs() {
+        let interface = name.text()
+        if interface != ADAPTER && interface != DEVICE && interface != GATT_SERVICE && interface != GATT_CHARACTERISTIC && interface != GATT_DESCRIPTOR { continue }
+        let o = Object { interface, properties: Map.new() }
+        for (key, value) in properties.pairs() { o.properties.insert(key.text(), value.clone()) }
+        b.lin.objects.insert(path.clone(), o)
+    }
+}
+
+priv fn Ble.lin_changed(mut b: Ble, path: str, interface: str, changed: Value, gone: Vec<Value>) {
+    let values = changed.pairs()
+    let known = false
+    let _ = b.lin.objects.modify(path, |mut o| {
+        if o.interface != interface { return }
+        known = true
+        for (key, value) in values { o.properties.insert(key.text(), value.clone()) }
+        for key in gone { let _ = o.properties.remove(key.text()) }
+    })
+    if !known { return }
+    let device = b.key_of(path)
+    if interface == GATT_CHARACTERISTIC {
+        let .Some(l) = b.links.get_view(device) else { return }
+        let key = attribute_key(l.turn, path)
+        for (name, value) in values { if name.text() == "Value" { b.emit(VALUE, device, key, 0, value.bytes()) } }
+        return
+    }
+    let advertised = false
+    for (name, value) in values {
+        match name.text() {
+            "Powered" => if path == b.lin.adapter && value.num() == 0 { b.lin.scanning = false; b.emit(STATE, 0, 0, 4, []) }
+            "Connected" => if value.num() == 0 { b.lin_dropped(path) }
+            "ServicesResolved" => if value.num() != 0 { b.emit(SERVICES, device, 0, 0, []) }
+            "RSSI" => advertised = true
+            "TxPower" => advertised = true
+            "Name" => advertised = true
+            "UUIDs" => advertised = true
+            "ManufacturerData" => advertised = true
+            "ServiceData" => advertised = true
+            _ => {}
+        }
+    }
+    if advertised { b.lin_found(path) }
+}
+
+priv fn Ble.lin_dropped(mut b: Ble, path: str) {
+    let device = b.key_of(path)
+    if b.links.contains(device) { b.emit(DROPPED, device, 0, 0, []) }
+}
+
+/// Reports a device as `found` in cocoa.blood does.
+priv fn Ble.lin_found(mut b: Ble, path: str) {
+    if !b.lin.scanning || b.key_of(path) == 0 { return }
+    let get = std.bytes.Bytes.new()
+    part(mut get, utf8_bytes(b.lin_property(path, "Name").text()))
+    let made = std.bytes.Bytes.new()
+    let makers = b.lin_property(path, "ManufacturerData").pairs()
+    if !makers.is_empty() { made.push_u16_le((makers[0].0.num() & 0xffff).to_u16()); made.push_bytes(makers[0].1.bytes()) }
+    part(mut get, made.view_of())
+    let services = std.bytes.Bytes.new()
+    for s in b.lin_property(path, "UUIDs").list() { part(mut services, utf8_bytes(s.text())) }
+    part(mut get, services.view_of())
+    let values = std.bytes.Bytes.new()
+    for (id, data) in b.lin_property(path, "ServiceData").pairs() { part(mut values, utf8_bytes(id.text())); part(mut values, data.bytes()) }
+    part(mut get, values.view_of())
+    let power: Vec<u8> = []
+    if b.lin_has(path, "TxPower") { power.push(dbm(b.lin_property(path, "TxPower").num())) }
+    part(mut get, power)
+    let signal = if b.lin_has(path, "RSSI") { dbm(b.lin_property(path, "RSSI").num()) } else { 255 }
+    b.emit(FOUND, b.key_of(path), 0, signal, get.view_of().to_vec())
+}
+
+priv fn dbm(n: i64) -> u8 { (std.num.clamp(n, -128, 126) + 128).to_u8() }
+
+/// A failure as `reason` reads it: the Bluetooth error code, or 0, and why. BlueZ has names for some codes.
+priv fn error_data(kind: u8, name: str, why: str) -> Vec<u8> {
+    let code: u8 = if kind != ANSWER && kind != WRITTEN && kind != SUBSCRIBED { 0 } else {
+        match name {
+            "org.bluez.Error.NotPermitted" => match why { "Read not permitted" => 2, "Write not permitted" => 3, _ => 0 }
+            "org.bluez.Error.NotSupported" => if kind == SUBSCRIBED { 0 } else { 6 }
+            "org.bluez.Error.NotAuthorized" => 8
+            "org.bluez.Error.InvalidOffset" => 7
+            "org.bluez.Error.InvalidValueLength" => 13
+            "org.bluez.Error.InvalidArguments" => match why { "Invalid offset" => 7, "Invalid Length" => 13, _ => 0 }
+            "org.bluez.Error.ImproperlyConfigured" => 0xfd
+            "org.bluez.Error.Failed" => if why.starts_with("Operation failed with ATT error: 0x") && why.len() >= 37 { (std.num.parse_u64_radix(why[35..37], 16) ?? 0).to_u8() } else { 0 }
+            _ => 0
+        }
+    }
+    let data: Vec<u8> = [code]
+    data.append_move(utf8_bytes(if why.is_empty() { name } else { "$why ($name)" }))
+    data
+}
+
+// --- Objects ---------------------------------------------------------------------------------------------------------
+
+priv fn Ble.lin_property(b: Ble, path: str, name: str) -> Value {
+    let .Some(o) = b.lin.objects.get_view(path) else { return .Num(0) }
+    o.properties.lookup(name) ?? .Num(0)
+}
+
+priv fn Ble.lin_has(b: Ble, path: str, name: str) -> bool { match b.lin.objects.get_view(path) { .Some(o) => o.properties.contains(name), .None => false } }
+
+pub fn Ble.lin_flag(b: Ble, d: Device, name: str) -> bool { b.lin_property(b.lin_path(d.key), name).num() != 0 }
+
+/// The device's path, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF". It stays when pairing shows a truer address.
+pub fn Ble.lin_path(b: Ble, key: u64) -> str { "${b.lin.adapter}/dev_${std.text.replace(address_text(key), ":", "_")}" }
+
+/// The key of the device that a path is of, or in; 0 for anything else.
+priv fn Ble.key_of(b: Ble, path: str) -> u64 {
+    let from = b.lin.adapter.len() + 5
+    if path.len() < from + 17 || !path.starts_with("${b.lin.adapter}/dev_") { return 0 }
+    address_of(std.text.replace(path[from..from + 17].clone(), "_", ":")) catch { _ => 0 }
+}
+
+/// An attribute's handle is the end of its path: "…/service0028/char0029/desc002b".
+priv fn handle_in(path: str) -> u64 { std.num.parse_u64_radix(path[path.len() - 4..], 16) catch { _ => 0 } }
+
+priv fn attribute_key(turn: u64, path: str) -> u64 { turn << 16 | handle_in(path) }
+
+pub fn Ble.lin_name(b: Ble, d: Device) -> str {
+    let path = b.lin_path(d.key)
+    let name = b.lin_property(path, "Alias").text()
+    // BlueZ makes one up from the address when there is none.
+    if name == std.text.replace(b.lin_property(path, "Address").text(), ":", "-") { "" } else { name }
+}
+
+pub fn Ble.lin_address(b: Ble, d: Device) -> Option<str> {
+    let text = b.lin_property(b.lin_path(d.key), "Address").text()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn Ble.lin_device(b: Ble, id: str) -> Option<Device> fails { BleError } {
+    let d = Device { key: address_of(id)? }
+    if b.lin.objects.contains(b.lin_path(d.key)) { return .Some(d) }
+    let want = address_text(d.key)
+    for path in b.lin.objects.keys() { if b.key_of(path) != 0 && b.lin_property(path, "Address").text() == want { return .Some(Device { key: b.key_of(path) }) } }
+    .None
+}
+
+pub fn Ble.lin_connected(b: Ble, services: Vec<str>) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for path in b.lin.objects.keys() {
+        let d = Device { key: b.key_of(path) }
+        if d.key == 0 || path != b.lin_path(d.key) || !b.lin_flag(d, "Connected") { continue }
+        if b.lin_property(path, "UUIDs").list().any(|u| services.contains(u.text())) { out.push(d) }
+    }
+    out
+}
+
+// --- Starting and scanning -------------------------------------------------------------------------------------------
+
+/// Learns what BlueZ has, and picks the first adapter that is on.
+pub fn Ble.lin_start(mut b: Ble, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.lin_add(b.pipe)
+    let nobody = Asked { kind: IGNORED, device: 0, attribute: 0 }
+    for rule in [
+        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'"
+        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/bluez'"
+        "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'"
+    ] {
+        let body = std.bytes.Bytes.new()
+        put_text(mut body, rule)
+        b.ask_of("org.freedesktop.DBus", b.pipe, "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", body.view_of(), nobody)?
+    }
+    b.ask(b.pipe, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", "", [], Asked { kind: REPLY, device: 0, attribute: 0 })?
+    let r = b.reply(REPLY, NOBODY, 0, until)?
+    if r.status != 0 {
+        let why = std.text.from_utf8_lossy(r.data[1..])
+        if why.contains("AccessDenied") { fail .NotAllowed(.System) }
+        if why.contains("ServiceUnknown") || why.contains("NameHasNoOwner") { fail .Failed("BlueZ is not running (systemctl start bluetooth)") }
+        fail .Failed(why)
+    }
+    let adapters = b.lin.objects.keys()
+    adapters.retain(|p| match b.lin.objects.get_view(p) { .Some(o) => o.interface == ADAPTER, .None => false })
+    adapters.retain(|p| !b.lin_has(p, "Roles") || b.lin_property(p, "Roles").list().any(|r| r.text() == "central"))
+    adapters.sort()
+    if adapters.is_empty() { fail .NoAdapter }
+    for p in adapters { if b.lin_property(p, "Powered").num() != 0 { b.lin.adapter = p.clone(); return } }
+    fail .Off
+}
+
+pub fn Ble.lin_scan(mut b: Ble) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let filter = std.bytes.Bytes.new()
+    put_key(mut filter, "Transport", "s")
+    put_text(mut filter, "le")
+    put_key(mut filter, "DuplicateData", "b") // off: nothing twice
+    pad(mut filter, 4)
+    filter.push_u32_le(0)
+    if !b.only.is_empty() {
+        let all = std.bytes.Bytes.new()
+        for s in b.only { put_text(mut all, s) }
+        put_key(mut filter, "UUIDs", "as")
+        put_array(mut filter, 4, all.view_of())
+    }
+    let body = std.bytes.Bytes.new()
+    put_array(mut body, 8, filter.view_of())
+    b.lin_call(b.pipe, b.lin.adapter, ADAPTER, "SetDiscoveryFilter", "a{sv}", body.view_of(), until)?
+    if b.lin.scanning { return }
+    b.lin.scanning = true
+    b.lin_call(b.pipe, b.lin.adapter, ADAPTER, "StartDiscovery", "", [], until) catch { e => { b.lin.scanning = false; fail e } }
+    // A program that ended without disconnecting left its device connected, and then the device does not advertise.
+    for path in b.lin.objects.keys() { if b.lin_property(path, "Connected").num() != 0 { b.lin_found(path) } }
+}
+
+pub fn Ble.lin_stop_scan(mut b: Ble) needs { Native, std.sys.Poll, std.sys.Clock } {
+    if !b.lin.scanning { return }
+    b.lin.scanning = false
+    let until = std.sys.Clock.now() + 2_000_000_000
+    // Before 5.88, BlueZ can refuse to stop and then never scan again. Starting and stopping once more helps (bleak #2021).
+    if !b.lin_stopped(until) {
+        b.lin_call(b.pipe, b.lin.adapter, ADAPTER, "StartDiscovery", "", [], until) catch { _ => return }
+        let _ = b.lin_stopped(until)
+    }
+    let none = std.bytes.Bytes.new()
+    put_array(mut none, 8, [])
+    b.lin_call(b.pipe, b.lin.adapter, ADAPTER, "SetDiscoveryFilter", "a{sv}", none.view_of(), until) catch { _ => () }
+}
+
+priv fn Ble.lin_stopped(mut b: Ble, until: u64) -> bool needs { Native, std.sys.Poll, std.sys.Clock } {
+    try { b.lin_call(b.pipe, b.lin.adapter, ADAPTER, "StopDiscovery", "", [], until)?; true } catch { e => !e.text().contains(IN_PROGRESS) }
+}
+
+// --- Connecting ------------------------------------------------------------------------------------------------------
+
+/// `Ble.connect` lets go of the device again when this fails.
+pub fn Ble.lin_connect(mut b: Ble, d: Device, only: Vec<str>, until: u64) needs { Native, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let path = b.lin_path(d.key)
+    // BlueZ forgets a device that it was not told to keep, some 30 s after the scan.
+    let now = std.sys.Clock.now()
+    if !b.lin.objects.contains(path) && b.find(if until > now { until - now } else { 0 }, [], |ad| ad.device == d)? is .None { fail .TimedOut }
+    let bus = lin_open(b.lin.address)?
+    std.sys.Poll.register(mut b.poll, bus, std.sys.Token { raw: bus.to_u64() + 2 }, std.sys.Interest.of(.Readable)) catch { e => { let _ = Lx.close(bus); fail .Failed("poll: $e") } }
+    b.lin_add(bus)
+    b.lin.count += 1
+    let l = Link.new()
+    l.bus = bus
+    l.turn = b.lin.count
+    b.links.insert(d.key, l) // from here on `disconnect` cleans up
+    // A program that ended without disconnecting leaves the device connected.
+    while !b.lin_flag(d, "Connected") { if b.lin_try(bus, d, until)? { break } }
+    if !b.lin_flag(d, "ServicesResolved") { let _ = b.answer(SERVICES, d, 0, until)? }
+    b.lin_look_up(d, only)
+    // BlueZ knows the packet size by now. It does not announce it, and leaves it out of what it tells about a device that
+    // is not connected.
+    let one = ""
+    for s in b.services(d) { if !s.characteristics.is_empty() { one = b.lin.paths.lookup(s.characteristics[0].key) ?? "" } }
+    if one.is_empty() { return }
+    let body = std.bytes.Bytes.new()
+    put_text(mut body, GATT_CHARACTERISTIC)
+    put_text(mut body, "MTU")
+    b.lin.count += 1
+    let n = b.lin.count
+    b.ask(bus, one, "org.freedesktop.DBus.Properties", "Get", "ss", body.view_of(), Asked { kind: PACKET, device: d.key, attribute: n })?
+    let _ = b.answer(REPLY, NOBODY, n, until)?
+}
+
+/// One try to connect: whether it worked. Radio noise makes some fail in a way that is worth another try.
+priv fn Ble.lin_try(mut b: Ble, bus: i32, d: Device, until: u64) -> bool needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.ask(bus, b.lin_path(d.key), DEVICE, "Connect", "", [], Asked { kind: CONNECTED, device: d.key, attribute: 0 })?
+    let dropped = false
+    let failed = false
+    while !(dropped && failed) {
+        let .Some(r) = b.record(until)? else { fail .TimedOut }
+        if r.device != d.key || (r.kind != CONNECTED && r.kind != DROPPED) { b.keep(move r)?; continue }
+        if r.kind == DROPPED { dropped = true; continue }
+        if r.status == 0 { return true }
+        if !std.text.from_utf8_lossy(r.data).contains("le-connection-abort-by-local") { fail reason(r) }
+        failed = true // and BlueZ says "disconnected", before or after this
+    }
+    false
+}
+
+/// Makes the [[Link]]'s services from BlueZ's objects.
+priv fn Ble.lin_look_up(mut b: Ble, d: Device, only: Vec<str>) {
+    let root = "${b.lin_path(d.key)}/"
+    let paths = b.lin.objects.keys()
+    paths.retain(|p| p.starts_with(root))
+    paths.sort() // a service, then its characteristics, each followed by its descriptors
+    let turn = b.lin.count
+    let services: Vec<Service> = []
+    let names: Map<u64, Name> = Map.new()
+    let within = "none"
+    for path in paths {
+        let id = b.lin_property(path, "UUID").text()
+        let handle = handle_in(path)
+        let key = attribute_key(turn, path)
+        let interface = match b.lin.objects.get_view(path) { .Some(o) => o.interface.clone(), .None => "" }
+        if interface == GATT_SERVICE {
+            if !only.is_empty() && !only.contains(id) { continue }
+            within = "$path/"
+            services.push(Service { uuid: id, handle, characteristics: [], denied: false })
+            continue
+        }
+        if !path.starts_with(within) { continue }
+        let s = services.len() - 1
+        names.insert(key, Name { uuid: id.clone(), handle })
+        b.lin.paths.insert(key, path.clone())
+        if interface == GATT_CHARACTERISTIC {
+            let properties: u64 = 0
+            for flag in b.lin_property(path, "Flags").list() { properties |= property_of(flag.text()) }
+            services[s].characteristics.push(Characteristic { uuid: id, handle, service: services[s].uuid.clone(), properties, descriptors: [], device: d, key })
+        } else {
+            let c = services[s].characteristics.len() - 1
+            services[s].characteristics[c].descriptors.push(Descriptor { uuid: id, handle, device: d, key })
+        }
+    }
+    services.sort_by_key(|s| s.handle)
+    let _ = b.links.modify(d.key, |mut l| { l.services = services.clone(); l.names = names.clone() })
+}
+
+priv fn property_of(flag: str) -> u64 {
+    match flag {
+        "broadcast" => BROADCAST, "read" => READ, "write-without-response" => WRITE_UNCONFIRMED, "write" => WRITE
+        "notify" => NOTIFY, "indicate" => INDICATE, "authenticated-signed-writes" => SIGNED_WRITE, "extended-properties" => EXTENDED
+        _ => 0
+    }
+}
+
+pub fn Ble.lin_disconnect(mut b: Ble, d: Device) needs { Native, std.sys.Poll, std.sys.Clock } {
+    let .Some(l) = b.links.get_view(d.key) else { return }
+    // Even when not connected: this also ends an attempt to connect.
+    b.ask(l.bus, b.lin_path(d.key), DEVICE, "Disconnect", "", [], Asked { kind: GONE, device: d.key, attribute: 0 }) catch { _ => return }
+    let until = std.sys.Clock.now() + 10_000_000_000 // as bleak: BlueZ itself waits 2 s before it disconnects
+    let answered = false
+    // Then once more, for what is left of this connection and must not pass for the next one's.
+    loop {
+        let r = b.record(if answered && !b.lin_flag(d, "Connected") { 0 } else { until }) catch { BleError.Interrupted => continue, _ => break }
+        let .Some(record) = r else { break }
+        if record.kind == GONE && record.device == d.key { answered = true } else { b.waiting.push(record) }
+    }
+}
+
+/// Closes the device's own bus connection.
+pub fn Ble.lin_release(mut b: Ble, l: Link) needs { Lx, std.sys.Poll } {
+    for key in l.names.keys() { let _ = b.lin.paths.remove(key) }
+    if b.lin.buses.remove(l.bus) is .None { return }
+    std.sys.Poll.deregister(mut b.poll, l.bus) ?? ()
+    let _ = Lx.close(l.bus)
+}
+
+// --- Attributes ------------------------------------------------------------------------------------------------------
+
+/// Asks a connected device something and waits. BlueZ does one thing at a time per attribute, and says so.
+priv fn Ble.lin_ask(mut b: Ble, d: Device, key: u64, interface: str, member: str, signature: str, body: [u8], kind: u8, until: u64) -> Vec<u8> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let bus = match b.links.get_view(d.key) { .Some(l) => l.bus, .None => fail .Disconnected("") }
+    let path = b.lin.paths.lookup(key) ?? ""
+    loop {
+        b.ask(bus, path, interface, member, signature, body, Asked { kind, device: d.key, attribute: key })?
+        let r = b.reply(kind, d, key, until)?
+        if r.status == 0 { return r.data }
+        if kind == SUBSCRIBED || !std.text.from_utf8_lossy(r.data).contains(IN_PROGRESS) { fail reason(r) }
+        if std.sys.Clock.now() >= until { fail .TimedOut }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+pub fn Ble.lin_fetch(mut b: Ble, d: Device, key: u64, descriptor: bool, until: u64) -> Vec<u8> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let options = std.bytes.Bytes.new()
+    put_array(mut options, 8, [])
+    b.lin_ask(d, key, if descriptor { GATT_DESCRIPTOR } else { GATT_CHARACTERISTIC }, "ReadValue", "a{sv}", options.view_of(), ANSWER, until)?
+}
+
+pub fn Ble.lin_write(mut b: Ble, d: Device, key: u64, descriptor: bool, bytes: [u8], confirmed: bool, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let options = std.bytes.Bytes.new()
+    if !descriptor {
+        put_key(mut options, "type", "s")
+        put_text(mut options, if confirmed { "request" } else { "command" })
+    }
+    let body = std.bytes.Bytes.new()
+    put_array(mut body, 1, bytes)
+    put_array(mut body, 8, options.view_of())
+    let _ = b.lin_ask(d, key, if descriptor { GATT_DESCRIPTOR } else { GATT_CHARACTERISTIC }, "WriteValue", "aya{sv}", body.view_of(), WRITTEN, until)?
+}
+
+pub fn Ble.lin_set_notify(mut b: Ble, c: Characteristic, on: bool, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let already = match b.links.get_view(c.device.key) { .Some(l) => l.subscribed.lookup(c.key) ?? false, .None => false }
+    if already == on { return }
+    let _ = b.lin_ask(c.device, c.key, GATT_CHARACTERISTIC, if on { "StartNotify" } else { "StopNotify" }, "", [], SUBSCRIBED, until)?
+}
+
+pub fn Ble.lin_cached(b: Ble, c: Characteristic) -> Option<Vec<u8>> {
+    let path = b.lin.paths.lookup(c.key) ?? ""
+    if b.lin_has(path, "Value") { .Some(b.lin_property(path, "Value").bytes()) } else { .None }
+}
+
+// --- Pairing ---------------------------------------------------------------------------------------------------------
+
+pub fn Ble.lin_pair(mut b: Ble, d: Device, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if b.lin_flag(d, "Paired") { return }
+    let path = b.lin_path(d.key)
+    let bus = match b.links.get_view(d.key) { .Some(l) => l.bus, .None => b.pipe }
+    let trusted = std.bytes.Bytes.new()
+    put_text(mut trusted, DEVICE)
+    put_text(mut trusted, "Trusted")
+    put_signature(mut trusted, "b")
+    pad(mut trusted, 4)
+    trusted.push_u32_le(1)
+    b.lin_call(bus, path, "org.freedesktop.DBus.Properties", "Set", "ssv", trusted.view_of(), until)?
+    // BlueZ asks an agent even when there is no code to compare. A desktop has one, other computers do not, and there
+    // bleak cannot pair.
+    let agent = std.bytes.Bytes.new()
+    put_text(mut agent, AGENT)
+    let gone = agent.view_of().to_vec()
+    put_text(mut agent, "NoInputNoOutput")
+    b.lin_call(bus, "/org/bluez", AGENTS, "RegisterAgent", "os", agent.view_of(), until)?
+    let failure: Option<BleError> = try { b.lin_call(bus, path, DEVICE, "Pair", "", [], until)?; .None } catch { e => .Some(e) }
+    b.ask(bus, "/org/bluez", AGENTS, "UnregisterAgent", "o", gone, Asked { kind: IGNORED, device: 0, attribute: 0 }) catch { _ => () }
+    if failure is .Some(e) { fail e }
+}
+
+/// BlueZ asks our agent, which there is only during `pair`: yes to a pairing without a code, no to all else.
+priv fn Ble.lin_agree(mut b: Ble, bus: i32, m: Message) needs { Lx } fails { BleError } {
+    let serial: u32 = 0
+    let _ = b.lin.buses.modify(bus, |mut x| { x.serial += 1; serial = x.serial })
+    let yes = m.path == AGENT && (m.member == "RequestAuthorization" || m.member == "Release" || m.member == "Cancel")
+    send_all(bus, reply_message(serial, m.sender, m.serial, if yes { "" } else { "org.bluez.Error.Rejected" }).view_of())?
+}
+
+pub fn Ble.lin_unpair(mut b: Ble, d: Device, until: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let body = std.bytes.Bytes.new()
+    put_text(mut body, b.lin_path(d.key))
+    b.lin_call(b.pipe, b.lin.adapter, ADAPTER, "RemoveDevice", "o", body.view_of(), until)?
+    // BlueZ says yes a moment before the device is gone.
+    while b.lin.objects.contains(b.lin_path(d.key)) { b.keep(b.record(until)? ?? return)? }
+}

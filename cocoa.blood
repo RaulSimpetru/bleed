@@ -1,0 +1,377 @@
+/// The Core Bluetooth half of bleed.blood: the calls, and the delegate class whose callbacks arrive on their own dispatch
+/// queue. Each callback writes one record into a pipe, so everything else happens on the caller's thread.
+namespace bleed
+
+/// An Objective-C object.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Class { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Sel { priv raw: u64 }
+
+@derive(Copy)
+@repr(C) pub struct PipeFds { read: i32, write: i32 }
+
+/// Core Bluetooth and the Objective-C runtime: `main` provides it, and [[Ble]] uses it.
+@target(os: "macos")
+pub extern service Cb {
+    @objc_class("CBCentralManager") fn manager_class() -> Class
+    @objc_class("CBUUID") fn uuid_class() -> Class
+    @objc_class("NSObject") fn object_class() -> Class
+    @objc_class("NSMutableArray") fn array_class() -> Class
+    @objc_class("NSData") fn data_class() -> Class
+    @objc_class("NSString") fn string_class() -> Class
+    @objc_class("NSUUID") fn identifier_class() -> Class
+    @objc_class("NSDictionary") fn dictionary_class() -> Class
+    @objc_class("NSNumber") fn number_class() -> Class
+    @c_symbol("CBAdvertisementDataLocalNameKey") fn local_name_key() -> std.ffi.Ptr<u64>
+    @c_symbol("CBAdvertisementDataManufacturerDataKey") fn manufacturer_key() -> std.ffi.Ptr<u64>
+    @c_symbol("CBAdvertisementDataServiceUUIDsKey") fn services_key() -> std.ffi.Ptr<u64>
+    @c_symbol("CBAdvertisementDataServiceDataKey") fn service_data_key() -> std.ffi.Ptr<u64>
+    @c_symbol("CBAdvertisementDataTxPowerLevelKey") fn power_key() -> std.ffi.Ptr<u64>
+    @c_symbol("CBCentralManagerScanOptionAllowDuplicatesKey") fn duplicates_key() -> std.ffi.Ptr<u64>
+
+    @objc("alloc") fn alloc(cls: Class) -> Obj
+    @objc("authorization") fn authorization(cls: Class) -> i64
+    @objc("initWithDelegate:queue:") fn init_manager(m: Obj, delegate: Obj, queue: Obj) -> Obj
+    @objc("state") fn state(m: Obj) -> i64
+    @objc("scanForPeripheralsWithServices:options:") fn scan(m: Obj, services: Option<Obj>, options: Option<Obj>)
+    @objc("stopScan") fn stop_scan(m: Obj)
+    @objc("connectPeripheral:options:") fn connect(m: Obj, p: Obj, options: Option<Obj>)
+    @objc("cancelPeripheralConnection:") fn cancel(m: Obj, p: Obj)
+    @objc("retrievePeripheralsWithIdentifiers:") fn known(m: Obj, ids: Obj) -> Obj
+    @objc("retrieveConnectedPeripheralsWithServices:") fn connected(m: Obj, services: Obj) -> Obj
+    @objc("retrieveAddressForPeripheral:") fn address(m: Obj, p: Obj) -> Option<Obj> // undocumented
+
+    @objc("setDelegate:") fn set_delegate(p: Obj, delegate: Obj)
+    @objc("delegate") fn delegate(m: Obj) -> Obj
+    @objc("state") fn link_state(p: Obj) -> i64
+    @objc("identifier") fn identifier(p: Obj) -> Obj
+    @objc("name") fn name(p: Obj) -> Option<Obj>
+    @objc("readRSSI") fn read_rssi(p: Obj)
+    @objc("discoverServices:") fn discover_services(p: Obj, only: Option<Obj>)
+    @objc("services") fn services(p: Obj) -> Option<Obj>
+    @objc("discoverCharacteristics:forService:") fn discover_characteristics(p: Obj, only: Option<Obj>, service: Obj)
+    @objc("characteristics") fn characteristics(service: Obj) -> Option<Obj>
+    @objc("discoverDescriptorsForCharacteristic:") fn discover_descriptors(p: Obj, c: Obj)
+    @objc("descriptors") fn descriptors(c: Obj) -> Option<Obj>
+    @objc("properties") fn properties(c: Obj) -> u64
+    @objc("UUID") fn uuid(c: Obj) -> Obj
+    @objc("UUIDString") fn uuid_string(u: Obj) -> Obj
+    @objc("handle") fn handle(attribute: Obj) -> Option<Obj> // undocumented, like startHandle
+    @objc("startHandle") fn start_handle(service: Obj) -> Option<Obj>
+    @objc("setNotifyValue:forCharacteristic:") fn set_notify(p: Obj, on: bool, c: Obj)
+    @objc("readValueForCharacteristic:") fn read_value(p: Obj, c: Obj)
+    @objc("readValueForDescriptor:") fn read_descriptor(p: Obj, d: Obj)
+    @objc("maximumWriteValueLengthForType:") fn max_write(p: Obj, kind: i64) -> u64
+    @objc("canSendWriteWithoutResponse") fn has_room(p: Obj) -> bool
+    @objc("writeValue:forCharacteristic:type:") fn write_value(p: Obj, data: Obj, c: Obj, kind: i64)
+    @objc("writeValue:forDescriptor:") fn write_descriptor(p: Obj, data: Obj, d: Obj)
+    @objc("value") fn value(c: Obj) -> Option<Obj>
+
+    @objc("array") fn array(cls: Class) -> Obj
+    @objc("addObject:") fn add(array: Obj, item: Obj)
+    @objc("count") fn count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn at(array: Obj, i: u64) -> Obj
+    @objc("objectForKey:") fn lookup(dictionary: Obj, key: Obj) -> Option<Obj>
+    @objc("allKeys") fn keys(dictionary: Obj) -> Obj
+    @objc("dictionaryWithObject:forKey:") fn dictionary(cls: Class, value: Obj, key: Obj) -> Obj
+    @objc("numberWithBool:") fn number(cls: Class, value: bool) -> Obj
+    @objc("integerValue") fn integer(number: Obj) -> i64
+    @objc("length") fn length(data: Obj) -> u64
+    @objc("getBytes:length:") fn copy_bytes(data: Obj, @ptr mut to: [u8], n: u64)
+    @objc("dataWithBytes:length:") fn data(cls: Class, @ptr bytes: [u8], n: u64) -> Obj
+    @objc("initWithBytes:length:encoding:") fn init_text(o: Obj, @ptr utf8: [u8], n: u64, encoding: u64) -> Obj
+    @objc("UUIDWithString:") fn uuid_from(cls: Class, text: Obj) -> Obj
+    @objc("initWithUUIDString:") fn init_identifier(o: Obj, text: Obj) -> Option<Obj>
+    @objc("UTF8String") fn utf8(text: Obj) -> Option<str>
+    @objc("localizedDescription") fn description(error: Obj) -> Option<Obj>
+    @objc("domain") fn domain(error: Obj) -> Obj
+    @objc("code") fn code(error: Obj) -> i64
+    @objc("isKindOfClass:") fn is_a(o: Obj, cls: Class) -> bool
+    @objc("respondsToSelector:") fn responds(o: Obj, sel: Sel) -> bool
+
+    fn queue(label: std.ffi.CStr, attributes: Option<Obj>) -> Obj = "dispatch_queue_create"
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    fn autorelease(o: Obj) -> Obj = "objc_autorelease"
+    fn pool() -> Obj = "objc_autoreleasePoolPush"
+    fn drain(pool: Obj) = "objc_autoreleasePoolPop"
+    fn find_class(name: std.ffi.CStr) -> Option<Class> = "objc_lookUpClass"
+    fn new_class(parent: Class, name: std.ffi.CStr, extra: u64) -> Class = "objc_allocateClassPair"
+    fn register_class(cls: Class) = "objc_registerClassPair"
+    fn add_method(cls: Class, sel: Sel, code: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn instance(cls: Class, extra: u64) -> Obj = "class_createInstance"
+    fn storage(o: Obj) -> u64 = "object_getIndexedIvars"
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn pipe(mut fds: PipeFds) -> i32 fails { std.os.Errno } = "pipe"
+    fn read_pipe(fd: i32, @ptr mut to: [u8], n: u64) -> i64 fails { std.os.Errno } = "read"
+    fn write_pipe(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write"
+
+    // Foreign memory is copied, never read in place: Blood lets no package from Git do that.
+    fn load_symbol(mut to: u64, from: std.ffi.Ptr<u64>, n: u64) -> u64 = "memcpy"
+    fn load_fds(mut to: PipeFds, from: u64, n: u64) -> u64 = "memcpy"
+    fn store_fds(to: u64, from: PipeFds, n: u64) -> u64 = "memcpy"
+
+    @c_symbol("ble_state") fn on_state() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
+    @c_symbol("ble_found") fn on_found() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("ble_connected") fn on_connected() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>
+    @c_symbol("ble_failed") fn on_failed() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_dropped") fn on_dropped() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_services") fn on_services() -> std.ffi.CFn<fn(Obj, Sel, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_characteristics") fn on_characteristics() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_descriptors") fn on_descriptors() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_subscribed") fn on_subscribed() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_written") fn on_written() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_value") fn on_value() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_signal") fn on_signal() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("ble_room") fn on_room() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
+}
+
+// --- Records: [kind][length u32][device u64][attribute u64][status][data] ---------------------------------------------
+
+pub const STATE: u8 = 'S' // status: the manager's state
+pub const FOUND: u8 = 'F' // status: signal in dBm + 128; data: see `found`
+pub const CONNECTED: u8 = 'C'
+pub const FAILED: u8 = 'X'
+pub const DROPPED: u8 = 'D'
+pub const SERVICES: u8 = 'V'
+pub const CHARACTERISTICS: u8 = 'H' // attribute: the service
+pub const DESCRIPTORS: u8 = 'P' // attribute: the characteristic, as below
+pub const SUBSCRIBED: u8 = 'N'
+pub const WRITTEN: u8 = 'W' // of a characteristic or a descriptor
+pub const VALUE: u8 = 'U' // a notification; on macOS the answer to a read too, also of a descriptor
+pub const ANSWER: u8 = 'A' // to a read, where the system tells the two apart
+pub const SIGNAL: u8 = 'R' // data: dBm + 128
+pub const ROOM: u8 = 'M' // for unconfirmed writes again
+pub const LATE: u8 = 0 // an answer nobody waits for any more
+// Except for STATE and FOUND, status is 1 when the step failed; data is then the Bluetooth error code, or 0, and why.
+
+pub struct Record { kind: u8, device: u64, attribute: u64, status: u8, data: Vec<u8> }
+
+pub const HEAD: u64 = 22
+
+pub fn Record.write(r: Record, mut to: std.bytes.Bytes) {
+    to.push_byte(r.kind)
+    to.push_u32_le(r.data.len().to_u32())
+    to.push_u64_le(r.device)
+    to.push_u64_le(r.attribute)
+    to.push_byte(r.status)
+    to.push_bytes(r.data)
+}
+
+/// Takes the first whole record off `rx`.
+pub fn Record.take(mut rx: std.bytes.Bytes) -> Option<Record> {
+    if rx.len() < HEAD { return .None }
+    let b = rx.view_of()
+    let end = HEAD + std.bytes.load_u32_le(b, 1).to_u64()
+    if b.len() < end { return .None }
+    let r = Record { kind: b[0], device: std.bytes.load_u64_le(b, 5), attribute: std.bytes.load_u64_le(b, 13), status: b[21], data: b[HEAD..end].to_vec() }
+    rx.consume(end)
+    .Some(r)
+}
+
+// --- Callbacks, on the dispatch queue ---------------------------------------------------------------------------------
+
+/// The pipe's descriptors sit in the delegate's own extra bytes, so a callback needs no global.
+priv fn emit(this: Obj, r: Record) needs { Cb } {
+    let bytes = std.bytes.Bytes.new()
+    r.write(mut bytes)
+    let fds = PipeFds { read: 0, write: 0 }
+    let _ = Cb.load_fds(mut fds, Cb.storage(this), 8)
+    // The pipe is never closed, so a write only ever waits (while it is full) or is interrupted.
+    while bytes.len() > 0 { bytes.consume((Cb.write_pipe(fds.write, bytes.view_of(), bytes.len()) ?? 0).to_u64()) }
+}
+
+/// Reports a finished step, or why it failed.
+priv fn done(this: Obj, kind: u8, device: Obj, attribute: u64, error: Option<Obj>) needs { Cb } {
+    let data: Vec<u8> = []
+    if error is .Some(e) {
+        data.push(if text_of(.Some(Cb.domain(e))) == "CBATTErrorDomain" { Cb.code(e).to_u8() } else { 0 })
+        let why = text_of(Cb.description(e))
+        data.append_move(utf8_bytes(if why.is_empty() { "unknown error" } else { why }))
+    }
+    emit(this, Record { kind, device: device.raw, attribute, status: if error is .Some(_) { 1 } else { 0 }, data })
+}
+
+pub fn text_of(text: Option<Obj>) -> str needs { Cb } {
+    match text { .Some(t) => Cb.utf8(t) ?? "", .None => "" }
+}
+
+/// The UUID of a service, characteristic or descriptor.
+pub fn uuid_of(attribute: Obj) -> str needs { Cb } { uuid(text_of(.Some(Cb.uuid_string(Cb.uuid(attribute))))) }
+
+/// An autoreleased NSString.
+pub fn text_object(text: str) -> Obj needs { Cb } { Cb.autorelease(Cb.init_text(Cb.alloc(Cb.string_class()), utf8_bytes(text), text.len(), 4)) }
+
+pub fn utf8_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.view_of().to_vec()
+}
+
+/// What Core Bluetooth holds as a value: mostly NSData, but text or a number for some descriptors.
+pub fn bytes_of(value: Option<Obj>) -> Vec<u8> needs { Cb } {
+    let .Some(v) = value else { return [] }
+    if Cb.is_a(v, Cb.string_class()) { return utf8_bytes(text_of(value)) }
+    if Cb.is_a(v, Cb.number_class()) {
+        let n = Cb.integer(v)
+        return [(n & 0xff).to_u8(), ((n >> 8) & 0xff).to_u8()]
+    }
+    let n = Cb.length(v)
+    let out = std.Vec.zeroed_u8(n)
+    Cb.copy_bytes(v, mut out, n)
+    out
+}
+
+/// The object a framework constant holds.
+pub fn constant(symbol: std.ffi.Ptr<u64>) -> Obj needs { Cb } {
+    let raw: u64 = 0
+    let _ = Cb.load_symbol(mut raw, symbol, 8)
+    Obj { raw }
+}
+
+@target(os: "macos")
+@c_fn("ble_state")
+priv fn state_changed(this: Obj, cmd: Sel, manager: Obj) needs { Cb } { emit(this, Record { kind: STATE, device: 0, attribute: 0, status: Cb.state(manager).to_u8(), data: [] }) }
+
+/// Data: name, manufacturer data, service UUIDs, service data, transmit power, each a [[part]].
+@target(os: "macos")
+@c_fn("ble_found")
+priv fn found(this: Obj, cmd: Sel, manager: Obj, peripheral: Obj, advertisement: Obj, rssi: Obj) needs { Cb } {
+    let get = std.bytes.Bytes.new()
+    // The advertised name is the fresh one; macOS keeps an old one on the peripheral.
+    let advertised = text_of(Cb.lookup(advertisement, constant(Cb.local_name_key())))
+    part(mut get, utf8_bytes(if advertised.is_empty() { text_of(Cb.name(peripheral)) } else { advertised }))
+    part(mut get, bytes_of(Cb.lookup(advertisement, constant(Cb.manufacturer_key()))))
+    let services = std.bytes.Bytes.new()
+    if Cb.lookup(advertisement, constant(Cb.services_key())) is .Some(list) {
+        for i in 0..Cb.count(list) { part(mut services, utf8_bytes(text_of(.Some(Cb.uuid_string(Cb.at(list, i)))))) }
+    }
+    part(mut get, services.view_of())
+    let values = std.bytes.Bytes.new()
+    if Cb.lookup(advertisement, constant(Cb.service_data_key())) is .Some(map) {
+        let keys = Cb.keys(map)
+        for i in 0..Cb.count(keys) {
+            part(mut values, utf8_bytes(text_of(.Some(Cb.uuid_string(Cb.at(keys, i))))))
+            part(mut values, bytes_of(Cb.lookup(map, Cb.at(keys, i))))
+        }
+    }
+    part(mut get, values.view_of())
+    let power: Vec<u8> = []
+    if Cb.lookup(advertisement, constant(Cb.power_key())) is .Some(n) { power.push(signal(n)) }
+    part(mut get, power)
+    // Retained for the other thread, which releases it again if it knows the device already.
+    emit(this, Record { kind: FOUND, device: Cb.retain(peripheral).raw, attribute: 0, status: signal(rssi), data: get.view_of().to_vec() })
+}
+
+/// [length u16][bytes]
+pub fn part(mut to: std.bytes.Bytes, bytes: [u8]) {
+    to.push_u16_le(bytes.len().to_u16())
+    to.push_bytes(bytes)
+}
+
+priv fn signal(dbm: Obj) -> u8 needs { Cb } { (std.num.clamp(Cb.integer(dbm), -128, 127) + 128).to_u8() }
+
+@target(os: "macos")
+@c_fn("ble_connected")
+priv fn connected(this: Obj, cmd: Sel, manager: Obj, peripheral: Obj) needs { Cb } { done(this, CONNECTED, peripheral, 0, .None) }
+
+@target(os: "macos")
+@c_fn("ble_failed")
+priv fn failed(this: Obj, cmd: Sel, manager: Obj, peripheral: Obj, error: Option<Obj>) needs { Cb } { done(this, FAILED, peripheral, 0, error) }
+
+@target(os: "macos")
+@c_fn("ble_dropped")
+priv fn dropped(this: Obj, cmd: Sel, manager: Obj, peripheral: Obj, error: Option<Obj>) needs { Cb } { done(this, DROPPED, peripheral, 0, error) }
+
+@target(os: "macos")
+@c_fn("ble_services")
+priv fn services_known(this: Obj, cmd: Sel, peripheral: Obj, error: Option<Obj>) needs { Cb } { done(this, SERVICES, peripheral, 0, error) }
+
+@target(os: "macos")
+@c_fn("ble_characteristics")
+priv fn characteristics_known(this: Obj, cmd: Sel, peripheral: Obj, service: Obj, error: Option<Obj>) needs { Cb } { done(this, CHARACTERISTICS, peripheral, service.raw, error) }
+
+@target(os: "macos")
+@c_fn("ble_descriptors")
+priv fn descriptors_known(this: Obj, cmd: Sel, peripheral: Obj, characteristic: Obj, error: Option<Obj>) needs { Cb } { done(this, DESCRIPTORS, peripheral, characteristic.raw, error) }
+
+@target(os: "macos")
+@c_fn("ble_subscribed")
+priv fn subscribed(this: Obj, cmd: Sel, peripheral: Obj, characteristic: Obj, error: Option<Obj>) needs { Cb } { done(this, SUBSCRIBED, peripheral, characteristic.raw, error) }
+
+/// Of a characteristic or a descriptor; `value_changed` too.
+@target(os: "macos")
+@c_fn("ble_written")
+priv fn written(this: Obj, cmd: Sel, peripheral: Obj, attribute: Obj, error: Option<Obj>) needs { Cb } { done(this, WRITTEN, peripheral, attribute.raw, error) }
+
+@target(os: "macos")
+@c_fn("ble_value")
+priv fn value_changed(this: Obj, cmd: Sel, peripheral: Obj, attribute: Obj, error: Option<Obj>) needs { Cb } {
+    if error is .Some(_) { return done(this, VALUE, peripheral, attribute.raw, error) }
+    emit(this, Record { kind: VALUE, device: peripheral.raw, attribute: attribute.raw, status: 0, data: bytes_of(Cb.value(attribute)) })
+}
+
+@target(os: "macos")
+@c_fn("ble_signal")
+priv fn signal_read(this: Obj, cmd: Sel, peripheral: Obj, rssi: Obj, error: Option<Obj>) needs { Cb } {
+    if error is .Some(_) { return done(this, SIGNAL, peripheral, 0, error) }
+    emit(this, Record { kind: SIGNAL, device: peripheral.raw, attribute: 0, status: 0, data: [signal(rssi)] })
+}
+
+@target(os: "macos")
+@c_fn("ble_room")
+priv fn room(this: Obj, cmd: Sel, peripheral: Obj) needs { Cb } { done(this, ROOM, peripheral, 0, .None) }
+
+// --- Setting up -------------------------------------------------------------------------------------------------------
+
+/// Makes a manager that reports to `fds`; its first record is the Bluetooth state.
+pub fn start(fds: PipeFds) -> Obj needs { Cb } {
+    let delegate = Cb.instance(delegate_class(), 8)
+    let _ = Cb.store_fds(Cb.storage(delegate), fds, 8)
+    Cb.init_manager(Cb.alloc(Cb.manager_class()), delegate, Cb.queue(c"blood.bleed", .None))
+}
+
+priv fn delegate_class() -> Class needs { Cb } {
+    if Cb.find_class(c"BloodBleDelegate") is .Some(cls) { return cls }
+    let cls = Cb.new_class(Cb.object_class(), c"BloodBleDelegate", 0)
+    method(cls, c"centralManagerDidUpdateState:", Cb.on_state().raw(), c"v@:@")
+    method(cls, c"centralManager:didDiscoverPeripheral:advertisementData:RSSI:", Cb.on_found().raw(), c"v@:@@@@")
+    method(cls, c"centralManager:didConnectPeripheral:", Cb.on_connected().raw(), c"v@:@@")
+    method(cls, c"centralManager:didFailToConnectPeripheral:error:", Cb.on_failed().raw(), c"v@:@@@")
+    method(cls, c"centralManager:didDisconnectPeripheral:error:", Cb.on_dropped().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didDiscoverServices:", Cb.on_services().raw(), c"v@:@@")
+    method(cls, c"peripheral:didDiscoverCharacteristicsForService:error:", Cb.on_characteristics().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didDiscoverDescriptorsForCharacteristic:error:", Cb.on_descriptors().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didUpdateNotificationStateForCharacteristic:error:", Cb.on_subscribed().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didWriteValueForCharacteristic:error:", Cb.on_written().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didWriteValueForDescriptor:error:", Cb.on_written().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didUpdateValueForCharacteristic:error:", Cb.on_value().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didUpdateValueForDescriptor:error:", Cb.on_value().raw(), c"v@:@@@")
+    method(cls, c"peripheral:didReadRSSI:error:", Cb.on_signal().raw(), c"v@:@@@")
+    method(cls, c"peripheralIsReadyToSendWriteWithoutResponse:", Cb.on_room().raw(), c"v@:@")
+    Cb.register_class(cls)
+    cls
+}
+
+priv fn method(cls: Class, name: std.ffi.CStr, code: u64, types: std.ffi.CStr) needs { Cb } {
+    let _ = Cb.add_method(cls, Cb.selector(name), code, types)
+}
+
+/// An autoreleased NSArray of CBUUIDs; None for an empty list, which Core Bluetooth takes as "all".
+pub fn uuid_array(uuids: [str]) -> Option<Obj> needs { Cb } fails { BleError } {
+    if uuids.is_empty() { return .None }
+    let array = Cb.array(Cb.array_class())
+    for u in uuids { Cb.add(array, Cb.uuid_from(Cb.uuid_class(), text_object(checked(u)?))) }
+    .Some(array)
+}
+
+/// The attribute's handle on the device, which macOS knows but does not document; else `other`.
+pub fn handle_of(attribute: Obj, service: bool, other: u64) -> u64 needs { Cb } {
+    if !Cb.responds(attribute, Cb.selector(if service { c"startHandle" } else { c"handle" })) { return other }
+    let told = match if service { Cb.start_handle(attribute) } else { Cb.handle(attribute) } { .Some(n) => Cb.integer(n), .None => 0 }
+    if told > 0 { told.to_u64() } else { other } // handles start at 1
+}

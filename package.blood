@@ -1,0 +1,33 @@
+/// Bluetooth Low Energy for macOS, Windows, Linux and Android, after Python's bleak.
+Package {
+    name: "bleed"
+    version: "0.6.1"
+    ffi: Ffi {
+        symbols: [
+            "CBCentralManager", "CBUUID", "NSObject", "NSMutableArray", "NSData", "NSString", "NSUUID", "NSDictionary",
+            "NSNumber", "CBAdvertisementDataLocalNameKey", "CBAdvertisementDataManufacturerDataKey",
+            "CBAdvertisementDataServiceUUIDsKey", "CBAdvertisementDataServiceDataKey",
+            "CBAdvertisementDataTxPowerLevelKey", "CBCentralManagerScanOptionAllowDuplicatesKey", "alloc",
+            "authorization", "initWithDelegate:queue:", "state", "scanForPeripheralsWithServices:options:", "stopScan",
+            "connectPeripheral:options:", "cancelPeripheralConnection:", "retrievePeripheralsWithIdentifiers:",
+            "retrieveConnectedPeripheralsWithServices:", "retrieveAddressForPeripheral:", "setDelegate:", "delegate",
+            "identifier", "name", "readRSSI", "discoverServices:", "services", "discoverCharacteristics:forService:",
+            "characteristics", "discoverDescriptorsForCharacteristic:", "descriptors", "properties", "UUID", "UUIDString",
+            "handle", "startHandle", "setNotifyValue:forCharacteristic:", "readValueForCharacteristic:",
+            "readValueForDescriptor:", "maximumWriteValueLengthForType:", "canSendWriteWithoutResponse",
+            "writeValue:forCharacteristic:type:", "writeValue:forDescriptor:", "value", "array", "addObject:", "count",
+            "objectAtIndex:", "objectForKey:", "allKeys", "dictionaryWithObject:forKey:", "numberWithBool:",
+            "integerValue", "length", "getBytes:length:", "dataWithBytes:length:", "initWithBytes:length:encoding:",
+            "UUIDWithString:", "initWithUUIDString:", "UTF8String", "localizedDescription", "domain", "code",
+            "isKindOfClass:", "respondsToSelector:", "dispatch_queue_create", "objc_retain", "objc_release", "objc_autorelease",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_lookUpClass", "objc_allocateClassPair",
+            "objc_registerClassPair", "class_addMethod", "class_createInstance", "object_getIndexedIvars",
+            "sel_registerName", "pipe", "pipe2", "read", "write", "memcpy", "ble_*",
+            "RoInitialize", "RoActivateInstance", "RoGetActivationFactory", "WindowsCreateString", "WindowsDeleteString",
+            "WindowsGetStringRawBuffer", "send", "recv", "close",
+        ]
+        common: Link { c_sources: ["android.c"] } // empty but on Linux and Android
+        macos: Link { frameworks: ["Foundation", "CoreBluetooth"] }
+        windows: Link { c_sources: ["windows.c"], libs: ["ws2_32", "runtimeobject"] }
+    }
+}

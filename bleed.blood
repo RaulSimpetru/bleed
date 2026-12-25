@@ -1,0 +1,889 @@
+/// Bluetooth Low Energy for macOS, Windows, Linux and Android, after Python's bleak. ../explore is a whole program that uses it.
+///
+/// Calls that ask the device something (`connect`, `read`, `write`, `subscribe`) wait for its answer. What arrives
+/// meanwhile is kept, in order, for `next`. Times are in nanoseconds, as in `std.sys.Clock`.
+namespace bleed
+
+const POWERED_ON: u8 = 5
+const CONNECTED_STATE: i64 = 2
+const UNKNOWN_SIGNAL: u8 = 255 // 127 dBm: macOS has no reading for this packet
+
+@derive(Copy, Eq)
+pub enum Blocker { User, System, Unknown }
+
+pub enum BleError {
+    Off,
+    NotAllowed(Blocker), // macOS: Privacy & Security › Bluetooth; Android: the app has not got the permissions
+    NoAdapter,
+    TimedOut,
+    Interrupted, // the `stop` descriptor given to `open` became readable
+    Disconnected(str), // why, or ""
+    NotFound(str), // the UUID or handle
+    Ambiguous(str), // the UUID that several characteristics have: pick one from `services`
+    Refused(u8), // the device's Bluetooth error code: `name_of_refusal`
+    Unsupported(str),
+    Failed(str),
+}
+
+pub fn BleError.text(e: BleError) -> str {
+    match e {
+        .Off => "Bluetooth is off"
+        .NotAllowed(who) => match who {
+            .User => "this program may not use Bluetooth"
+            .System => "this computer's administrator does not allow Bluetooth"
+            .Unknown => "Bluetooth is not allowed"
+        }
+        .NoAdapter => "no Bluetooth adapter found"
+        .TimedOut => "timed out"
+        .Interrupted => "interrupted"
+        .Disconnected(why) => if why.is_empty() { "the device disconnected" } else { why.clone() }
+        .NotFound(what) => "the device has no $what"
+        .Ambiguous(uuid) => "the device has several characteristics $uuid"
+        .Refused(code) => "the device refused: ${name_of_refusal(code)}"
+        .Unsupported(why) => why.clone()
+        .Failed(why) => why.clone()
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Device { priv key: u64 }
+
+pub struct Advertisement {
+    pub device: Device
+    pub name: str // "" when it has none
+    pub rssi: Option<i64> // dBm
+    pub power: Option<i64> // dBm, as sent
+    pub services: Vec<str>
+    pub company: Option<u16> // who `manufacturer` is from: `name_of_company`
+    pub manufacturer: Vec<u8>
+    pub service_data: Vec<ServiceData>
+}
+
+pub struct ServiceData { pub uuid: str, pub data: Vec<u8> }
+
+pub struct Service {
+    pub uuid: str
+    pub handle: u64
+    pub characteristics: Vec<Characteristic>
+    pub denied: bool // Windows keeps it for itself or for another program, so `characteristics` is empty
+}
+
+pub struct Characteristic {
+    pub uuid: str
+    pub handle: u64 // unlike the UUID, unique on the device
+    pub service: str
+    pub properties: u64
+    pub descriptors: Vec<Descriptor>
+    pub device: Device
+    priv key: u64
+}
+
+pub struct Descriptor { pub uuid: str, pub handle: u64, pub device: Device, priv key: u64 }
+
+// Bits of `Characteristic.properties`.
+pub const BROADCAST: u64 = 0x01
+pub const READ: u64 = 0x02
+pub const WRITE_UNCONFIRMED: u64 = 0x04
+pub const WRITE: u64 = 0x08
+pub const NOTIFY: u64 = 0x10
+pub const INDICATE: u64 = 0x20
+pub const SIGNED_WRITE: u64 = 0x40
+pub const EXTENDED: u64 = 0x80
+
+pub fn Characteristic.can(c: Characteristic, property: u64) -> bool { (c.properties & property) != 0 }
+
+pub fn Characteristic.descriptor(c: Characteristic, id: str) -> Descriptor fails { BleError } {
+    let want = checked(id)?
+    for d in c.descriptors { if d.uuid == want { return d.clone() } }
+    fail .NotFound("descriptor $want")
+}
+
+pub enum Event {
+    Found(Advertisement),
+    Notified { device: Device, uuid: str, handle: u64, value: Vec<u8> },
+    Disconnected { device: Device, why: str },
+    Off,
+}
+
+/// The library's own calls into the system: `main` provides them, next to `std.sys.Host`.
+pub bundle Native = { Cb, Win, Lx, Droid }
+
+/// All that the library's functions need.
+pub bundle System = { Native, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Poll, std.sys.Clock }
+
+pub struct Ble {
+    priv manager: Obj
+    priv pipe: i32
+    priv stop: Option<i32>
+    priv poll: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv rx: std.bytes.Bytes
+    priv buffer: Vec<u8>
+    priv waiting: Vec<Record> // unasked records that arrived while a call waited for its answer
+    priv known: Map<u64, bool> // macOS: every device seen, each retained once for the program's life
+    priv links: Map<u64, Link> // by device
+    priv overdue: Vec<Overdue>
+    priv only: Vec<str> // the services the running scan is for
+    priv win: Windows
+    priv lin: Bluez
+    priv droid: bool // this Linux is Android
+    priv polled: bool // Windows: waits with the poller, not on the queue
+}
+
+/// A connected device. Its attributes are retained until it is let go of.
+struct Link { services: Vec<Service>, names: Map<u64, Name>, subscribed: Map<u64, bool>, wrote: bool, win: WinLink, bus: i32, turn: u64, mtu: u64 }
+
+fn Link.new() -> Link {
+    Link { services: [], names: Map.new(), subscribed: Map.new(), wrote: false, win: WinLink { device: 0, session: 0, watching: 0, services: [], listening: Map.new() }, bus: -1, turn: 0, mtu: 23 }
+}
+
+
+struct Name { uuid: str, handle: u64 }
+
+/// A request that was given up, and whose answer is still to come.
+@derive(Copy)
+struct Overdue { kind: u8, device: u64, attribute: u64 }
+
+/// Any spelling of a UUID in its long lower-case form: "180F" is "0000180f-0000-1000-8000-00805f9b34fb".
+pub fn uuid(text: str) -> str {
+    let short = std.text.lower(text)
+    match short.len() {
+        4 => "0000$short-0000-1000-8000-00805f9b34fb"
+        8 => "$short-0000-1000-8000-00805f9b34fb"
+        _ => short
+    }
+}
+
+/// The same, or `Failed` when it is no UUID: Core Bluetooth ends the program over those.
+pub fn checked(text: str) -> str fails { BleError } {
+    let long = uuid(text)
+    let good = long.len() == 36
+    for i in 0..long.len() {
+        let c = long.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (c == '-') || !(dash || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { good = false }
+    }
+    if !good { fail .Failed("\"$text\" is not a UUID") }
+    long
+}
+
+/// What a UUID stands for, for instance "Battery Level"; "" for one that is not in bleak's tables.
+pub fn name_of(id: str) -> str {
+    let long = uuid(id)
+    if long.starts_with("0000") && long.ends_with("-0000-1000-8000-00805f9b34fb") {
+        let b = std.bytes.Bytes.new()
+        let _ = b.push_hex_decoded(long[4..8]) ?? return ""
+        return name_of_uuid16(std.bytes.load_u16_be(b.view_of(), 0))
+    }
+    name_of_uuid128(long)
+}
+
+/// Starts Bluetooth and waits until it is on. Once `stop` is readable (say a `SignalWatcher`'s descriptor), the call
+/// that is waiting fails `Interrupted`, once; later calls work again, so a program can still disconnect.
+/// What it opens stays open until the program ends, so open it once and keep it.
+pub fn Ble.open(stop: Option<i32>, timeout: u64) -> Ble needs { System } fails { BleError } {
+    let until = std.sys.Clock.now() + timeout
+    let win = Windows { queue: 0, wake: 0, woken: 0, radio: 0, watcher: 0, watching: 0, heard: Map.new() }
+    let lin = Bluez.new("")
+    let fds = PipeFds { read: 0, write: 0 }
+    let droid = false
+    if std.os.target() is .Windows {
+        let (r, w) = sockets() catch { e => fail .Failed("sockets: $e") }
+        win.woken = std.os.with_win32_socket(r.borrow(), |s| s) ?? 0
+        win.wake = std.os.with_win32_socket(w.borrow(), |s| s) ?? 0
+        win.queue = Win.queue()
+        if stop is .Some(_) { Win.wake(win.queue, win.wake, win.woken) }
+        fds.read = std.os.into_raw(move r)
+        fds.write = std.os.into_raw(move w)
+    } else if std.os.target() is .Linux {
+        droid = Droid.here() != 0
+        if droid { fds.read = droid_open()? } else {
+            lin.address = socket_path(std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? "unix:path=/var/run/dbus/system_bus_socket")?
+            fds.read = lin_open(lin.address)?
+        }
+    } else {
+        let _ = Cb.pipe(mut fds) catch { e => fail .Failed("pipe: $e") }
+    }
+    let readable = std.sys.Interest.of(.Readable)
+    let poll = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, fds.read, std.sys.Token { raw: 0 }, readable)?
+        if stop is .Some(fd) { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, readable)? }
+        p
+    } catch { e => fail .Failed("poll: $e") }
+    let b = Ble {
+        manager: if std.os.target() is .Windows { Obj { raw: 0 } } else if std.os.target() is .Linux { Obj { raw: 0 } } else { start(fds) }, pipe: fds.read, stop, poll, ready: [], rx: std.bytes.Bytes.new(), buffer: std.Vec.zeroed_u8(65536)
+        waiting: [], known: Map.new(), links: Map.new(), overdue: [], only: [], win, lin, droid, polled: stop is .Some(_)
+    }
+    if std.os.target() is .Windows { b.win_start(until)?; return b }
+    if std.os.target() is .Linux { if !droid { b.lin_start(until)? }; return b }
+    while b.record(until)? is .Some(r) {
+        if r.kind != STATE { continue }
+        match r.status {
+            POWERED_ON => return b
+            4 => fail .Off
+            3 => fail .NotAllowed(match Cb.authorization(Cb.manager_class()) { 1 => .System, 2 => .User, _ => .Unknown })
+            2 => fail .NoAdapter
+            _ => continue // still starting
+        }
+    }
+    fail .TimedOut // macOS is still asking the user
+}
+
+/// Readable when `next` may have something: for a program that polls its own descriptors too.
+pub fn Ble.fd(mut b: Ble) -> i32 needs { Native } {
+    if std.os.target() is .Windows && !b.polled { b.polled = true; Win.wake(b.win.queue, b.win.wake, b.win.woken) }
+    b.pipe
+}
+
+/// The next event, or None after `timeout`. `Some(0)` only looks; `None` waits for as long as it takes.
+pub fn Ble.next(mut b: Ble, timeout: Option<u64>) -> Option<Event> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let until = match timeout { .Some(t) => std.sys.Clock.now() + t, .None => std.u64.MAX }
+    loop {
+        let r: Option<Record> = if b.waiting.is_empty() { b.record(until)? } else { .Some(b.waiting.remove(0) ?? return .None) }
+        let .Some(record) = r else { return .None }
+        if b.event(move record) is .Some(e) { return .Some(e) }
+    }
+}
+
+// --- Scanning --------------------------------------------------------------------------------------------------------
+
+/// Starts scanning for devices that advertise one of `services`; `[]` is for every device. A device is found again
+/// whenever it advertises, so its signal stays current. Linux: devices that are connected already, which do not advertise,
+/// are found too, without a signal.
+pub fn Ble.scan(mut b: Ble, services: [str]) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.only = []
+    for s in services { b.only.push(checked(s)?) }
+    if std.os.target() is .Windows { return b.win_scan()? }
+    if std.os.target() is .Linux { return if b.droid { b.droid_scan()? } else { b.lin_scan()? } }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    let filter = uuid_array(services)?
+    let again = Cb.dictionary(Cb.dictionary_class(), Cb.number(Cb.number_class(), true), constant(Cb.duplicates_key()))
+    Cb.scan(b.manager, filter, .Some(again))
+}
+
+pub fn Ble.stop_scan(mut b: Ble) needs { Native, std.sys.Poll, std.sys.Clock } {
+    if std.os.target() is .Windows { b.win_stop_scan() } else if std.os.target() is .Linux { if b.droid { droid_stop_scan() } else { b.lin_stop_scan() } } else { Cb.stop_scan(b.manager) }
+}
+
+/// Scans until a device passes `want`; None when none did.
+pub fn Ble.find(mut b: Ble, timeout: u64, services: [str], want: |Advertisement| -> bool) -> Option<Advertisement> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let until = std.sys.Clock.now() + timeout
+    b.scan(services)?
+    defer b.stop_scan()
+    while b.record(until)? is .Some(r) {
+        if r.kind != FOUND { b.keep(move r)?; continue }
+        if b.advertisement(r) is .Some(ad) && want(ad) { return .Some(ad) }
+    }
+    .None
+}
+
+/// Scans for the whole time and answers every device seen, each with its last advertisement.
+pub fn Ble.discover(mut b: Ble, time: u64, services: [str]) -> Vec<Advertisement> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let seen: Vec<Advertisement> = []
+    let until = std.sys.Clock.now() + time
+    b.scan(services)?
+    defer b.stop_scan()
+    while b.record(until)? is .Some(r) {
+        if r.kind != FOUND { b.keep(move r)?; continue }
+        let .Some(ad) = b.advertisement(r) else { continue }
+        let device = ad.device
+        seen.retain(|s| s.device != device)
+        seen.push(ad)
+    }
+    seen
+}
+
+// --- Devices ---------------------------------------------------------------------------------------------------------
+
+/// What `device` finds the device by: its Bluetooth address on Windows, Linux and Android, an identifier of this Mac's own on macOS.
+pub fn Ble.id(b: Ble, d: Device) -> str needs { Native } {
+    if std.os.target() is .Windows { return address_text(d.key) }
+    if std.os.target() is .Linux { return address_text(d.key) }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    text_of(.Some(Cb.uuid_string(Cb.identifier(obj(d)))))
+}
+
+/// The name the system remembers for the device, or "".
+pub fn Ble.name(b: Ble, d: Device) -> str needs { Native } {
+    if std.os.target() is .Windows { return b.win_name(d) }
+    if std.os.target() is .Linux { return if b.droid { droid_name(d) } else { b.lin_name(d) } }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    text_of(Cb.name(obj(d)))
+}
+
+/// The device's Bluetooth address, "AA:BB:CC:DD:EE:FF", where the system tells it (macOS: undocumented).
+pub fn Ble.address(b: Ble, d: Device) -> Option<str> needs { Native } {
+    if std.os.target() is .Windows { return .Some(address_text(d.key)) }
+    if std.os.target() is .Linux { return if b.droid { .Some(address_text(d.key)) } else { b.lin_address(d) } }
+    if !Cb.responds(b.manager, Cb.selector(c"retrieveAddressForPeripheral:")) { return .None }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    let bytes = bytes_of(Cb.address(b.manager, obj(d)))
+    if bytes.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        if i > 0 { out.push_byte(':') }
+        out.push_hex(bytes[i].to_u64(), 2, .Upper)
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// The device with this [[Ble.id]], without scanning. None when this computer has not seen it before; Windows and Android
+/// find out only when they connect.
+pub fn Ble.device(mut b: Ble, id: str) -> Option<Device> needs { Native } fails { BleError } {
+    if std.os.target() is .Windows { return .Some(b.win_device(id)?) }
+    if std.os.target() is .Linux { return if b.droid { .Some(Device { key: address_of(id)? }) } else { b.lin_device(id)? } }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    let ids = Cb.array(Cb.array_class())
+    let .Some(one) = Cb.init_identifier(Cb.alloc(Cb.identifier_class()), text_object(checked(id)?)) else { return .None }
+    Cb.add(ids, one)
+    Cb.release(one)
+    let known = b.devices(Cb.known(b.manager, ids))
+    if known.is_empty() { .None } else { .Some(known[0]) }
+}
+
+/// macOS and Linux: the devices connected to this computer, by any program, that have one of these services.
+pub fn Ble.connected(mut b: Ble, services: [str]) -> Vec<Device> needs { Native } fails { BleError } {
+    if std.os.target() is .Windows { fail .Unsupported("Windows does not tell what is connected") }
+    if std.os.target() is .Linux {
+        if b.droid { fail .Unsupported("Android does not tell which services a connected device has") }
+        let want: Vec<str> = []
+        for s in services { want.push(checked(s)?) }
+        return b.lin_connected(want)
+    }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    let .Some(filter) = uuid_array(services)? else { return [] }
+    b.devices(Cb.connected(b.manager, filter))
+}
+
+/// Connects and looks up everything the device has. After a failure the device is let go of again. Core Bluetooth
+/// sometimes drops the first try, so try again.
+pub fn Ble.connect(mut b: Ble, d: Device, timeout: u64) needs { Native, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.connect_for(d, [], timeout)?
+}
+
+/// Connects and looks up only these services, which is faster.
+pub fn Ble.connect_for(mut b: Ble, d: Device, services: [str], timeout: u64) needs { Native, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let until = std.sys.Clock.now() + timeout
+    let wanted: Vec<str> = []
+    for s in services { wanted.push(checked(s)?) }
+    if std.os.target() is .Linux {
+        b.disconnect(d)
+        if b.droid { return b.droid_connect(d, wanted, until) catch { e => { b.disconnect(d); fail e } } }
+        return b.lin_connect(d, wanted, until) catch { e => { b.disconnect(d); fail e } }
+    }
+    if std.os.target() is .Windows {
+        b.disconnect(d)
+        return b.win_connect(d, wanted, until) catch { e => { b.disconnect(d); fail e } }
+    }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    let only = uuid_array(services)?
+    let p = obj(d)
+    b.forget(d)
+    Cb.set_delegate(p, Cb.delegate(b.manager))
+    Cb.connect(b.manager, p, .None)
+    try {
+        let _ = b.answer(CONNECTED, d, 0, until)?
+        Cb.discover_services(p, only)
+        let _ = b.answer(SERVICES, d, 0, until)?
+        // One question at a time: that is all a Bluetooth link does.
+        for s in items(Cb.services(p)) {
+            Cb.discover_characteristics(p, .None, s)
+            let _ = b.answer(CHARACTERISTICS, d, s.raw, until)?
+            for c in items(Cb.characteristics(s)) {
+                Cb.discover_descriptors(p, c)
+                let _ = b.answer(DESCRIPTORS, d, c.raw, until)?
+            }
+        }
+        b.links.insert(d.key, link(d))
+    } catch { e => {
+        b.disconnect(d)
+        fail e
+    } }
+}
+
+/// Lets go of the device and waits up to 2 s (Linux: 10 s, of which BlueZ always takes 2) until it is gone. Reports no `Disconnected` event.
+pub fn Ble.disconnect(mut b: Ble, d: Device) needs { Native, std.sys.Poll, std.sys.Clock } {
+    if std.os.target() is .Windows { b.win_disconnect(d) } else if std.os.target() is .Linux { if b.droid { b.droid_disconnect(d) } else { b.lin_disconnect(d) } } else if Cb.link_state(obj(d)) != 0 {
+        Cb.cancel(b.manager, obj(d))
+        let until = std.sys.Clock.now() + 2_000_000_000
+        loop {
+            let r = b.record(until) catch { BleError.Interrupted => continue, _ => break } // interrupted only once
+            let .Some(record) = r else { break }
+            if record.device == d.key && (record.kind == DROPPED || record.kind == FAILED) { break }
+            b.waiting.push(record)
+        }
+    }
+    b.forget(d)
+}
+
+pub fn Ble.is_connected(b: Ble, d: Device) -> bool needs { Native } {
+    let .Some(l) = b.links.get_view(d.key) else { return false }
+    if std.os.target() is .Windows { l.win.active() } else if std.os.target() is .Linux { if b.droid { droid_connected(d) } else { b.lin_flag(d, "Connected") } } else { Cb.link_state(obj(d)) == CONNECTED_STATE }
+}
+
+/// Pairs with a device, connected or not, that asks for no code. macOS pairs by itself, once a program reads or writes
+/// something that needs it.
+pub fn Ble.pair(mut b: Ble, d: Device, timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if std.os.target() is .Linux {
+        let until = std.sys.Clock.now() + timeout
+        return if b.droid { b.droid_pair(d, until)? } else { b.lin_pair(d, until)? }
+    }
+    if !(std.os.target() is .Windows) { fail .Unsupported("macOS pairs by itself when a device asks for it") }
+    b.win_pair(d, std.sys.Clock.now() + timeout)?
+}
+
+/// Forgets the pairing, which ends a connection too.
+pub fn Ble.unpair(mut b: Ble, d: Device, timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if std.os.target() is .Linux && b.droid { fail .Unsupported("on Android, forget the device in the Bluetooth settings") }
+    if std.os.target() is .Linux { return b.lin_unpair(d, std.sys.Clock.now() + timeout)? }
+    if !(std.os.target() is .Windows) { fail .Unsupported("on macOS, forget the device in System Settings › Bluetooth") }
+    b.win_unpair(d, std.sys.Clock.now() + timeout)?
+}
+
+/// macOS and Android: the signal of a connected device, in dBm.
+pub fn Ble.signal(mut b: Ble, d: Device, timeout: u64) -> i64 needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if std.os.target() is .Windows { fail .Unsupported("Windows does not measure the signal of a connected device") }
+    if std.os.target() is .Linux && !b.droid { fail .Unsupported("BlueZ does not tell the signal of a connected device") }
+    let until = b.ready_for(SIGNAL, d, 0, timeout)?
+    if std.os.target() is .Linux { droid_ask(SIGNAL, d, 0, false, [])? } else { Cb.read_rssi(obj(d)) }
+    let got = b.answer(SIGNAL, d, 0, until)?
+    got[0].to_i64() - 128
+}
+
+/// The connection's packet size, from which `max_write` follows.
+pub fn Ble.mtu(b: Ble, d: Device) -> u64 needs { Native } { b.max_write(d, false) + 3 }
+
+/// The most bytes one write may carry.
+pub fn Ble.max_write(b: Ble, d: Device, confirmed: bool) -> u64 needs { Native } {
+    if std.os.target() is .Linux {
+        if confirmed { return 512 }
+        if b.droid { return droid_mtu(d) - 3 }
+        return match b.links.get_view(d.key) { .Some(l) => l.mtu, .None => 23 } - 3
+    }
+    if !(std.os.target() is .Windows) { return Cb.max_write(obj(d), if confirmed { 0 } else { 1 }) }
+    if confirmed { return 512 }
+    let .Some(l) = b.links.get_view(d.key) else { return 20 }
+    ((get(l.win.session, SESSION_MAX_PDU) catch { _ => 23 }) & 0xffff) - 3
+}
+
+// --- What a device has -----------------------------------------------------------------------------------------------
+
+/// Everything a connected device has: services, their characteristics, and their descriptors.
+pub fn Ble.services(b: Ble, d: Device) -> Vec<Service> {
+    match b.links.lookup(d.key) { .Some(l) => l.services, .None => [] }
+}
+
+/// The device's characteristic with this UUID, short or long.
+pub fn Ble.characteristic(b: Ble, d: Device, id: str) -> Characteristic fails { BleError } {
+    let want = checked(id)?
+    let hits: Vec<Characteristic> = []
+    for s in b.services(d) { for c in s.characteristics { if c.uuid == want { hits.push(c.clone()) } } }
+    if hits.len() > 1 { fail .Ambiguous(want) }
+    if hits.is_empty() && b.services(d).any(|s| s.denied) { fail .Failed("no characteristic $want, but Windows denies access to some of the device's services") }
+    hits.pop() ?? fail .NotFound("characteristic $want")
+}
+
+/// The device's characteristic with this handle.
+pub fn Ble.characteristic_at(b: Ble, d: Device, handle: u64) -> Characteristic fails { BleError } {
+    for s in b.services(d) { for c in s.characteristics { if c.handle == handle { return c.clone() } } }
+    fail .NotFound("characteristic with handle $handle")
+}
+
+/// Reads the value. On macOS, while subscribed to the same characteristic, a notification that comes first is taken for
+/// the answer, because Core Bluetooth does not tell them apart; [[Ble.read_where]] can.
+pub fn Ble.read(mut b: Ble, c: Characteristic, timeout: u64) -> Vec<u8> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.fetch(c.device, c.key, false, false, timeout)?
+}
+
+/// Reads while subscribed: a value that `want` turns down was a notification, and is kept for `next`.
+pub fn Ble.read_where(mut b: Ble, c: Characteristic, timeout: u64, want: |[u8]| -> bool) -> Vec<u8> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if std.os.target() is .Windows { return b.read(c, timeout)? }
+    if std.os.target() is .Linux { return b.read(c, timeout)? }
+    let until = b.ready_for(VALUE, c.device, c.key, timeout)?
+    Cb.read_value(obj(c.device), Obj { raw: c.key })
+    let turned_down: Vec<Record> = []
+    let value = try {
+        loop {
+            let value = b.answer(VALUE, c.device, c.key, until)?
+            if want(value) { break value }
+            turned_down.push(Record { kind: VALUE, device: c.device.key, attribute: c.key, status: 0, data: value })
+        }
+    } catch { e => { b.waiting.append_move(move turned_down); fail e } }
+    b.waiting.append_move(move turned_down)
+    value
+}
+
+/// The value the system last saw, without asking the device. None when it saw none; Windows asks the device then.
+pub fn Ble.cached(mut b: Ble, c: Characteristic, timeout: u64) -> Option<Vec<u8>> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if std.os.target() is .Windows { return .Some(b.fetch(c.device, c.key, false, true, timeout)?) }
+    b.attached(c.device, c.key)?
+    if std.os.target() is .Linux { return if b.droid { droid_cached(c)? } else { b.lin_cached(c) } }
+    let pool = Cb.pool()
+    defer Cb.drain(pool)
+    let value = Cb.value(Obj { raw: c.key })
+    if value is .None { .None } else { .Some(bytes_of(value)) }
+}
+
+/// Writes and waits until the device confirms it, or writes unconfirmed if that is all the characteristic can do.
+pub fn Ble.write(mut b: Ble, c: Characteristic, bytes: [u8], timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if !c.can(WRITE) && c.can(WRITE_UNCONFIRMED) { return b.write_unconfirmed(c, bytes, timeout)? }
+    let until = b.ready_for(WRITTEN, c.device, c.key, timeout)?
+    if std.os.target() is .Linux { return if b.droid { b.droid_write(c.device, c.key, bytes, true, until)? } else { b.lin_write(c.device, c.key, false, bytes, true, until)? } }
+    if std.os.target() is .Windows { b.win_write(c.device, c.key, false, bytes, true)? } else {
+        let pool = Cb.pool()
+        Cb.write_value(obj(c.device), Cb.data(Cb.data_class(), bytes, bytes.len()), Obj { raw: c.key }, 0)
+        Cb.drain(pool)
+    }
+    let _ = b.answer(WRITTEN, c.device, c.key, until)?
+}
+
+/// Writes without confirmation, which is faster. Waits until the system has room for it.
+pub fn Ble.write_unconfirmed(mut b: Ble, c: Characteristic, bytes: [u8], timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if std.os.target() is .Linux {
+        let until = b.ready_for(WRITTEN, c.device, c.key, timeout)?
+        return if b.droid { b.droid_write(c.device, c.key, bytes, false, until)? } else { b.lin_write(c.device, c.key, false, bytes, false, until)? }
+    }
+    if std.os.target() is .Windows {
+        let until = b.ready_for(WRITTEN, c.device, c.key, timeout)?
+        b.win_write(c.device, c.key, false, bytes, false)?
+        let _ = b.answer(WRITTEN, c.device, c.key, until)?
+        return
+    }
+    b.attached(c.device, c.key)?
+    let p = obj(c.device)
+    let until = std.sys.Clock.now() + timeout
+    // On a new connection macOS may say "no room" until something was written.
+    let first = false
+    let _ = b.links.modify(c.device.key, |mut l| { first = !l.wrote; l.wrote = true })
+    while !first && !Cb.has_room(p) {
+        let .Some(r) = b.record(until)? else { fail .TimedOut }
+        let lost = r.kind == DROPPED && r.device == c.device.key
+        b.keep(move r)?
+        if lost { fail .Disconnected("") }
+    }
+    let pool = Cb.pool()
+    Cb.write_value(p, Cb.data(Cb.data_class(), bytes, bytes.len()), Obj { raw: c.key }, 1)
+    Cb.drain(pool)
+}
+
+pub fn Ble.read_descriptor(mut b: Ble, d: Descriptor, timeout: u64) -> Vec<u8> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.fetch(d.device, d.key, true, false, timeout)?
+}
+
+/// Writes a descriptor, but not the one (2902) that turns notifications on: that is what `subscribe` is for.
+pub fn Ble.write_descriptor(mut b: Ble, d: Descriptor, bytes: [u8], timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if d.uuid == uuid("2902") { fail .Unsupported("use subscribe and unsubscribe instead of writing descriptor 2902") }
+    let until = b.ready_for(WRITTEN, d.device, d.key, timeout)?
+    if std.os.target() is .Linux { return if b.droid { b.droid_write(d.device, d.key, bytes, true, until)? } else { b.lin_write(d.device, d.key, true, bytes, true, until)? } }
+    if std.os.target() is .Windows { b.win_write(d.device, d.key, true, bytes, true)? } else {
+        let pool = Cb.pool()
+        Cb.write_descriptor(obj(d.device), Cb.data(Cb.data_class(), bytes, bytes.len()), Obj { raw: d.key })
+        Cb.drain(pool)
+    }
+    let _ = b.answer(WRITTEN, d.device, d.key, until)?
+}
+
+/// From here on the characteristic's values arrive as `Notified` events, until `unsubscribe` or the link ends.
+pub fn Ble.subscribe(mut b: Ble, c: Characteristic, timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.set_notify(c, true, timeout)?
+}
+
+pub fn Ble.unsubscribe(mut b: Ble, c: Characteristic, timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.set_notify(c, false, timeout)?
+}
+
+// --- Inside: requests ------------------------------------------------------------------------------------------------
+
+priv fn Ble.set_notify(mut b: Ble, c: Characteristic, on: bool, timeout: u64) needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let until = b.ready_for(SUBSCRIBED, c.device, c.key, timeout)?
+    if std.os.target() is .Windows { b.win_set_notify(c, on, until)? } else if std.os.target() is .Linux { if b.droid { b.droid_set_notify(c, on, until)? } else { b.lin_set_notify(c, on, until)? } } else {
+        Cb.set_notify(obj(c.device), on, Obj { raw: c.key })
+        let _ = b.answer(SUBSCRIBED, c.device, c.key, until)?
+    }
+    let _ = b.links.modify(c.device.key, |mut l| { l.subscribed.insert(c.key, on) })
+}
+
+priv fn Ble.fetch(mut b: Ble, d: Device, key: u64, descriptor: bool, cached: bool, timeout: u64) -> Vec<u8> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    if std.os.target() is .Linux {
+        let until = b.ready_for(ANSWER, d, key, timeout)?
+        if !b.droid { return b.lin_fetch(d, key, descriptor, until)? }
+        droid_ask(ANSWER, d, key, false, [])?
+        return b.answer(ANSWER, d, key, until)?
+    }
+    let kind = if std.os.target() is .Windows { ANSWER } else { VALUE }
+    let until = b.ready_for(kind, d, key, timeout)?
+    if std.os.target() is .Windows { b.win_read(d, key, descriptor, cached)? } else if descriptor { Cb.read_descriptor(obj(d), Obj { raw: key }) } else { Cb.read_value(obj(d), Obj { raw: key }) }
+    b.answer(kind, d, key, until)?
+}
+
+/// Fails unless the device is connected and the attribute is from this connection, not an earlier one.
+priv fn Ble.attached(b: Ble, d: Device, key: u64) needs { Native } fails { BleError } {
+    let .Some(l) = b.links.get_view(d.key) else { fail .Disconnected("the device is not connected") }
+    if !b.is_connected(d) { fail .Disconnected("") }
+    if key != 0 && !l.names.contains(key) { fail .NotFound("such attribute on this connection: look it up again") }
+}
+
+/// Before a request: waits for the overdue answer to an earlier one of the same kind, which would pass for this one's;
+/// on Android for every overdue answer, because it takes no request before the last one is answered.
+/// Answers the time by which this request must be done.
+priv fn Ble.ready_for(mut b: Ble, kind: u8, d: Device, key: u64, timeout: u64) -> u64 needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    b.attached(d, key)?
+    let until = std.sys.Clock.now() + timeout
+    while b.overdue.any(|o| o.device == d.key && (b.droid || (o.kind == kind && o.attribute == key))) {
+        let .Some(r) = b.record(until)? else { fail .TimedOut }
+        b.keep(move r)?
+    }
+    until
+}
+
+/// Waits for the device's answer to one request; what else arrives is kept for `next`.
+pub fn Ble.answer(mut b: Ble, kind: u8, d: Device, attribute: u64, until: u64) -> Vec<u8> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let r = b.reply(kind, d, attribute, until)?
+    if r.status != 0 { fail reason(r) }
+    r.data
+}
+
+/// The same, but a failure is an answer too.
+pub fn Ble.reply(mut b: Ble, kind: u8, d: Device, attribute: u64, until: u64) -> Record needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let late = Overdue { kind, device: d.key, attribute }
+    loop {
+        let .Some(r) = b.record(until) catch { e => { b.overdue.push(late); fail e } } else { break }
+        if r.device == d.key {
+            if r.kind == kind && r.attribute == attribute { return r }
+            if r.kind == FAILED { fail reason(r) }
+            if r.kind == DROPPED {
+                let why = said(r)
+                b.waiting.push(r)
+                fail .Disconnected(why)
+            }
+        }
+        b.keep(move r) catch { e => { b.overdue.push(late); fail e } }
+    }
+    b.overdue.push(late)
+    fail .TimedOut
+}
+
+/// Why a step failed.
+pub fn reason(r: Record) -> BleError {
+    if r.data.len() > 0 && r.data[0] != 0 { .Refused(r.data[0]) } else { .Failed(said(r)) }
+}
+
+priv fn said(r: Record) -> str { if r.data.is_empty() { "" } else { std.text.from_utf8_lossy(r.data[1..]) } }
+
+pub fn Ble.keep(mut b: Ble, move r: Record) fails { BleError } {
+    let off = r.kind == STATE && r.status != POWERED_ON
+    b.waiting.push(move r)
+    if off { fail .Off }
+}
+
+/// Drops what is left of an earlier connection to `d`.
+priv fn Ble.forget(mut b: Ble, d: Device) needs { Native, std.sys.Poll } {
+    if b.links.remove(d.key) is .Some(l) {
+        if std.os.target() is .Windows { l.win_release() } else if std.os.target() is .Linux { if !b.droid { b.lin_release(l) } } else { for key in l.names.keys() { Cb.release(Obj { raw: key }) } }
+    }
+    b.waiting.retain(|r| r.kind == FOUND || r.device != d.key)
+    b.overdue.retain(|o| o.device != d.key)
+}
+
+/// The next record from the callbacks, or None once `until` has passed.
+pub fn Ble.record(mut b: Ble, until: u64) -> Option<Record> needs { Native, std.sys.Poll, std.sys.Clock } fails { BleError } {
+    let last = false
+    loop {
+        if Record.take(mut b.rx) is .Some(r) {
+            if r.no_scan() { fail reason(r) }
+            if b.is_late(r) { r.kind = LATE }
+            return .Some(r)
+        }
+        if last { return .None }
+        let now = std.sys.Clock.now()
+        let left = if until > now { until - now } else { 0 }
+        last = left == 0
+        if std.os.target() is .Windows && !b.polled {
+            // Rounded up, so as not to wake early; at most a day at a time.
+            let ms = std.num.min((left + 999_999) / 1_000_000, 86_400_000).to_u32()
+            let room = b.buffer.len()
+            let n = Win.take(b.win.queue, mut b.buffer, room, ms)
+            b.rx.push_bytes(b.buffer[0..n])
+            continue
+        }
+        let timeout: Option<u64> = if until == std.u64.MAX { .None } else { .Some(left) }
+        let _ = std.sys.Poll.wait(mut b.poll, mut b.ready, timeout) catch { e => fail .Failed("poll: $e") }
+        for i in 0..b.ready.len() {
+            if b.ready[i].token.raw == 1 {
+                if b.stop is .Some(fd) { std.sys.Poll.deregister(mut b.poll, fd) ?? () }
+                b.stop = .None
+                fail .Interrupted
+            }
+            if std.os.target() is .Linux {
+                if b.droid {
+                    let room = b.buffer.len()
+                    let n = (Droid.read_pipe(b.pipe, mut b.buffer, room) ?? 0).to_u64()
+                    b.rx.push_bytes(b.buffer[0..n])
+                    continue
+                }
+                let token = b.ready[i].token.raw
+                b.lin_read(if token == 0 { b.pipe } else { (token - 2).to_i32() })?
+                continue
+            }
+            let room = b.buffer.len()
+            let n = if std.os.target() is .Windows { Win.take(b.win.queue, mut b.buffer, room, 0) } else { (Cb.read_pipe(b.pipe, mut b.buffer, room) ?? 0).to_u64() }
+            b.rx.push_bytes(b.buffer[0..n])
+        }
+    }
+}
+
+/// Whether this is the overdue answer to a request that was given up. While subscribed, a value may as well be a
+/// notification, so it is not thrown away.
+priv fn Ble.is_late(mut b: Ble, r: Record) -> bool {
+    if b.overdue.is_empty() { return false }
+    let .Some(i) = b.overdue.find_index(|o| o.kind == r.kind && o.device == r.device && o.attribute == r.attribute) else { return false }
+    let _ = b.overdue.remove(i) ?? return false
+    if r.kind != VALUE || r.status != 0 { return true }
+    let .Some(l) = b.links.get_view(r.device) else { return true }
+    !(l.subscribed.lookup(r.attribute) ?? false)
+}
+
+/// What a record means to the program.
+priv fn Ble.event(mut b: Ble, move r: Record) -> Option<Event> needs { Native, std.sys.Poll } {
+    let device = Device { key: r.device }
+    match r.kind {
+        FOUND => match b.advertisement(r) { .Some(ad) => .Some(.Found(ad)), .None => .None }
+        VALUE => {
+            if r.status != 0 { return .None }
+            let .Some(l) = b.links.get_view(r.device) else { return .None }
+            let .Some(n) = l.names.get_view(r.attribute) else { return .None }
+            // BlueZ tells of every value it sees, those we read too.
+            if std.os.target() is .Linux && !b.droid && !(l.subscribed.lookup(r.attribute) ?? false) { return .None }
+            .Some(.Notified { device, uuid: n.uuid.clone(), handle: n.handle, value: r.data })
+        }
+        DROPPED => {
+            if !b.links.contains(r.device) { return .None } // already let go of
+            b.forget(device)
+            .Some(.Disconnected { device, why: said(r) })
+        }
+        STATE => if r.status == POWERED_ON { .None } else { .Some(.Off) }
+        _ => .None
+    }
+}
+
+// --- Inside: reading Core Bluetooth's objects ------------------------------------------------------------------------
+
+priv fn obj(d: Device) -> Obj { Obj { raw: d.key } }
+
+priv fn items(array: Option<Obj>) -> Vec<Obj> needs { Native } {
+    let out: Vec<Obj> = []
+    if array is .Some(a) { for i in 0..Cb.count(a) { out.push(Cb.at(a, i)) } }
+    out
+}
+
+/// The devices in an array, each retained the first time it is seen.
+priv fn Ble.devices(mut b: Ble, array: Obj) -> Vec<Device> needs { Native } {
+    let out: Vec<Device> = []
+    for p in items(.Some(array)) {
+        if !b.known.contains(p.raw) { b.known.insert(Cb.retain(p).raw, true) }
+        out.push(Device { key: p.raw })
+    }
+    out
+}
+
+/// Everything Core Bluetooth has found on a device, each attribute retained for the [[Link]]'s life.
+priv fn link(d: Device) -> Link needs { Native } {
+    let l = Link.new()
+    let n: u64 = 0 // for macOS versions that do not tell handles
+    for s in items(Cb.services(obj(d))) {
+        n += 1
+        let service = Service { uuid: uuid_of(s), handle: handle_of(s, true, n), characteristics: [], denied: false }
+        for c in items(Cb.characteristics(s)) {
+            n += 1
+            let item = Characteristic {
+                uuid: uuid_of(c), handle: handle_of(c, false, n), service: service.uuid.clone(), properties: Cb.properties(c)
+                descriptors: [], device: d, key: Cb.retain(c).raw
+            }
+            l.names.insert(c.raw, Name { uuid: item.uuid.clone(), handle: item.handle })
+            for x in items(Cb.descriptors(c)) {
+                n += 1
+                let desc = Descriptor { uuid: uuid_of(x), handle: handle_of(x, false, n), device: d, key: Cb.retain(x).raw }
+                l.names.insert(x.raw, Name { uuid: desc.uuid.clone(), handle: desc.handle })
+                item.descriptors.push(desc)
+            }
+            service.characteristics.push(item)
+        }
+        l.services.push(service)
+    }
+    l
+}
+
+/// None for a device the scan is not for: macOS also passes on what other programs scan for.
+priv fn Ble.advertisement(mut b: Ble, r: Record) -> Option<Advertisement> needs { Native } {
+    if std.os.target() is .MacOs { if b.known.contains(r.device) { Cb.release(Obj { raw: r.device }) } else { b.known.insert(r.device, true) } }
+    let ad = if std.os.target() is .Windows { b.win_advertisement(r) } else if b.droid { droid_advertisement(r) } else { parse(r) }
+    if b.only.is_empty() || ad.services.any(|s| b.only.contains(s)) { .Some(ad) } else { .None }
+}
+
+/// Splits [length u16][bytes] parts.
+priv fn parts(data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 2 <= data.len() {
+        let n = std.bytes.load_u16_le(data, at).to_u64()
+        out.push(data[at + 2..at + 2 + n].to_vec())
+        at += 2 + n
+    }
+    out
+}
+
+priv fn parse(r: Record) -> Advertisement {
+    let p = parts(r.data)
+    let services: Vec<str> = []
+    for s in parts(p[2]) { services.push(uuid(std.text.from_utf8_lossy(s))) }
+    let pairs = parts(p[3])
+    let service_data: Vec<ServiceData> = []
+    for i in 0..pairs.len() / 2 { service_data.push(ServiceData { uuid: uuid(std.text.from_utf8_lossy(pairs[2 * i])), data: pairs[2 * i + 1].clone() }) }
+    let made = p[1].len() >= 2
+    Advertisement {
+        device: Device { key: r.device }, name: std.text.from_utf8_lossy(p[0]), services, service_data
+        rssi: if r.status == UNKNOWN_SIGNAL { .None } else { .Some(r.status.to_i64() - 128) }
+        power: if p[4].is_empty() { .None } else { .Some(p[4][0].to_i64() - 128) }
+        company: if made { .Some(std.bytes.load_u16_le(p[1], 0)) } else { .None }
+        manufacturer: if made { p[1][2..].to_vec() } else { [] }
+    }
+}
+
+test "records survive the pipe whole, however the bytes arrive" {
+    let sent = std.bytes.Bytes.new()
+    Record { kind: VALUE, device: 7, attribute: 9, status: 0, data: [1, 2] }.write(mut sent)
+    Record { kind: CONNECTED, device: 8, attribute: 0, status: 1, data: [] }.write(mut sent)
+    let rx = std.bytes.Bytes.new()
+    let got: Vec<Record> = []
+    for i in 0..sent.len() {
+        rx.push_byte(sent.view_of()[i])
+        if Record.take(mut rx) is .Some(r) { got.push(r) }
+    }
+    assert got.len() == 2 && rx.len() == 0
+    assert got[0].kind == VALUE && got[0].device == 7 && got[0].attribute == 9 && got[0].status == 0 && got[0].data == [1, 2]
+    assert got[1].kind == CONNECTED && got[1].device == 8 && got[1].status == 1 && got[1].data.is_empty()
+}
+
+test "an advertisement keeps everything it says" {
+    let data: Vec<u8> = [2, 0, 'H', 'i', 3, 0, 0x4c, 0, 9, 6, 0, 4, 0, '1', '8', '0', 'F', 9, 0, 4, 0, '1', '8', '0', 'A', 1, 0, 5, 1, 0, 132]
+    let ad = parse(Record { kind: FOUND, device: 0, attribute: 0, status: 73, data })
+    assert ad.name == "Hi" && ad.rssi == .Some(-55) && ad.power == .Some(4)
+    assert ad.company == .Some(0x4c) && name_of_company(0x4c) == "Apple, Inc." && ad.manufacturer == [9]
+    assert ad.services == [uuid("180f")]
+    assert ad.service_data.len() == 1 && ad.service_data[0].uuid == "0000180a-0000-1000-8000-00805f9b34fb" && ad.service_data[0].data == [5]
+}
+
+test "UUIDs: short, long, wrong, named" {
+    assert (checked("180F") ?? "") == "0000180f-0000-1000-8000-00805f9b34fb"
+    assert (checked("0000AB12-5643-4D53-84A9-7F2ED5B3E58F") ?? "") == "0000ab12-5643-4d53-84a9-7f2ed5b3e58f"
+    for wrong in ["", "180", "18OF", "0000ab12-5643-4d53-84a9-7f2ed5b3e58", "0000ab12-5643-4d53-84a97-f2ed5b3e58f"] { assert (checked(wrong) ?? "no") == "no" }
+    assert name_of("2A19") == "Battery Level" && name_of("0000ab12-5643-4d53-84a9-7f2ed5b3e58f") == ""
+}

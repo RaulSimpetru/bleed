@@ -65,13 +65,13 @@ while b.<mark>next</mark>(.None)? is .Some(event) {
 
 <section id="tried">
   <h2>What has been tried</h2>
-  <p>It is new, and no Android phone has run it yet. This is what each system has seen.</p>
+  <p>It is new, and has run on one Mac, one Windows PC and one Android phone. This is what each system has seen.</p>
   <div class="scroll"><table>
     <tr><th></th><th>Real radio</th><th>Simulated device</th></tr>
-    <tr><th>macOS</th><td>Scanning</td><td>Everything</td></tr>
+    <tr><th>macOS 27</th><td>Finding, connecting, reading, writing, streaming and disconnecting</td><td>Everything</td></tr>
     <tr><th>Windows 11</th><td>Everything except <code>pair</code>, <code>unpair</code>, <code>read_where</code> and Bluetooth being turned off</td><td>Nothing</td></tr>
     <tr><th>Linux</th><td>Nothing</td><td>Everything except <code>read_where</code>, with the real BlueZ</td></tr>
-    <tr><th>Android</th><td>Nothing</td><td>Connecting, reading, writing, streaming, pairing, a lost link and Bluetooth turned off and on, in Android 17’s emulator</td></tr>
+    <tr><th>Android 17</th><td>The same, on one phone</td><td>Connecting, reading, writing, streaming, pairing, a lost link and Bluetooth turned off and on, in Android 17’s emulator</td></tr>
   </table></div>
 </section>
 
@@ -92,7 +92,7 @@ while b.<mark>next</mark>(.None)? is .Some(event) {
 <section id="install">
   <h2>Install</h2>
   <p>Add this to the <code>deps</code> of your <code>package.blood</code>. It needs Blood 0.0.22.</p>
-  <div class="copy"><button type="button">Copy</button><pre class="code"><code>Dep { name: "bleed", source: .Git { url: "https://github.com/RaulSimpetru/bleed.git", tag: "v0.6.1" },
+  <div class="copy"><button type="button">Copy</button><pre class="code"><code>Dep { name: "bleed", source: .Git { url: "https://github.com/RaulSimpetru/bleed.git", tag: "v0.6.2" },
     caps: [.Clock, .Net, .Env], allow_ffi: true, allow_callbacks: [
     "ble_state", "ble_found", "ble_connected", "ble_failed", "ble_dropped",
     "ble_services", "ble_characteristics", "ble_descriptors", "ble_subscribed",

@@ -1,8 +1,8 @@
 # bleed
 
-[![The word BLEED, dripping](https://raulsimpetru.github.io/bleed/card.jpg)](https://raulsimpetru.github.io/bleed/)
+[![The word BLEED, dripping](https://simpetru.com/bleed/card.jpg)](https://simpetru.com/bleed/)
 
-**[Website, with a film and a room of devices to play with](https://raulsimpetru.github.io/bleed/)**
+**[Website, with a film and a room of devices to play with](https://simpetru.com/bleed/)**
 
 Bluetooth Low Energy for [Blood](https://github.com/anomalyco/blood) 0.0.22 on macOS, Windows, Linux and Android, after Python's [bleak](https://github.com/hbldh/bleak). It calls Core Bluetooth directly, speaks D-Bus to BlueZ by itself, and has one small C file for Windows, whose Bluetooth can only be reached through tables of function pointers. Android needs a C file and a Java class, because Android calls back only Java. **It has run on an Android emulator, not on a real phone yet**: see Limits.
 

@@ -119,7 +119,7 @@ document.fonts.load('600 100px Title').finally(() => {
 
 // ---- The race. Medians from the README, always against btleplug's better figure.
 const SPEED = {
-  macOS: ['btleplug 0.13.7 on a simulated device, without radio. Each value is the median of 7 runs.', ['CPU time for 40,000 packets', 429, 912, 'ms'], ['CPU time for 5 s at one packet per 9 ms', 56, 74, 'ms'], ['Delay of a packet', 25, 53, 'µs'], ['Memory', 6.2, 7.7, 'MB'], ['Program size', 557, 769, 'KB']],
+  macOS: ['btleplug 0.13.7 on a simulated device, without radio. Each value is the median of 7 runs.', ['CPU time for 40,000 packets in 5 s', 429, 912, 'ms'], ['CPU time for 555 packets in 5 s', 56, 74, 'ms'], ['Delay of a packet', 25, 53, 'µs'], ['Memory', 6.2, 7.7, 'MB'], ['Program size', 557, 769, 'KB']],
   Linux: ['btleplug 0.13.7 on an emulated computer, with the real BlueZ and a virtual controller. Each value is the median of 5 runs.', ['CPU time to find and connect', 27, 84, 'ms'], ['CPU time for 555 packets', 201, 371, 'ms'], ['CPU time for 4,000 packets', 1828, 2862, 'ms']],
   Windows: ['btleplug 0.13.7 over real radio. Each value is the median of 7 runs. Single runs differ by a factor of up to 2. Thus the CPU time is about equal.', ['CPU cycles for 555 packets', 939, 1146, 'M'], ['CPU cycles for 4,000 packets', 2306, 2530, 'M'], ['Memory', 15.3, 18.8, 'MB'], ['Program size', 540, 524, 'KB']],
   Android: ['btleplug 0.13.7 on the Android 17 emulator, without a phone. Each value is the median of 9 runs. With 4,000 packets, the difference is not larger than the difference between two sessions.', ['CPU time for 555 packets', 71, 90, 'ms'], ['CPU time for 4,000 packets', 185, 211, 'ms'], ['Library size', 755, 866, 'KB']],

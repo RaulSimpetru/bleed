@@ -1,12 +1,14 @@
 <div align="center">
 
-<a href="https://simpetru.com/bleed/"><img src="https://simpetru.com/bleed/bleed.gif" alt="The word BLEAK loses its last two letters and becomes BLEED, which drips" width="720"></a>
+<a href="https://simpetru.com/bleed/"><img src="https://simpetru.com/bleed/bleed.gif" alt="The word BLEAK loses its last two letters and becomes BLEED, which drips" width="480"></a>
 
 **Bluetooth Low Energy for Blood.**
 
 [Website and film](https://simpetru.com/bleed/) · [Get started](#get-started) · [Examples](#examples) · [Coming from bleak](docs/bleak.md)
 
 </div>
+
+https://github.com/user-attachments/assets/4d4ed75e-187e-4444-9e0d-9215d9dae0db
 
 > [!WARNING]
 > **bleed is new, and so is Blood.** Only Windows has been tested over real radio. On macOS that was only scanning, and Linux and Android have only run against simulated devices, no phone yet. [What has been tried](docs/systems.md#what-has-been-tried) has the details.

@@ -11,10 +11,11 @@ const KINDS = {
   lamp: { letter: 3, at: [.75, .65], phone: [.36, .6], service: '1815', every: 1500, out: true },
   headphones: { letter: 4, at: [.9, .82], phone: [.8, .57], service: '180F', every: 2600, value: () => '87 % battery', call: 'b.read(battery, 5' + S },
 }
-let W, H, drips = [], drops = [], beats = [0, 0, 0, 0, 0]
+let W, H, top = 0, before = 1, feet = [], drips = [], drops = []
 const say = (text, call) => { const d = document.createElement('div'); d.textContent = text; if (call) d.className = 'call'; log.append(d); while (log.childElementCount > 6) log.firstChild.remove() }
-/** Where the blood leaves a letter: on its foot, in the letter's own place even while it still moves. */
-const foot = i => { const s = letters[i]; return { x: word.offsetLeft + s.offsetLeft + s.offsetWidth * [.3, .3, .4, .4, .3][i], y: word.offsetTop + s.offsetTop + s.offsetHeight * .885 } }
+/** Where the blood leaves a letter: on its foot, in the letter's own place even while it still moves. Measured by `size`. */
+const foot = i => feet[i]
+const measure = i => { const s = letters[i]; return { wide: s.offsetWidth, x: word.offsetLeft + s.offsetLeft + s.offsetWidth * [.3, .3, .4, .4, .3][i], y: word.offsetTop + s.offsetTop + s.offsetHeight * .885 } }
 
 const devices = $$('.device').map((el, n) => {
   const d = { el, n, ...KINDS[el.dataset.kind], name: $('strong', el).textContent, x: 0, y: 0, vx: 0, vy: 0, vein: null, grown: 0, packets: [], due: 0, held: false, on: false }
@@ -46,18 +47,21 @@ function leave(d, asked) {
 /** One packet has come to its end. */
 function arrive(d) {
   if (d.out) { d.on = !d.on; d.el.classList.toggle('on', d.on); d.text = d.on ? 'On' : 'Off'; return }
-  beats[d.letter] = 1; d.text = d.value(); say(d.call ? `${d.name}: ${d.text}` : `.Notified { device: ${d.name}, value: ${d.text} }`)
+  const s = letters[d.letter]; s.classList.remove('beat'); requestAnimationFrame(() => s.classList.add('beat')); d.text = d.value(); say(d.call ? `${d.name}: ${d.text}` : `.Notified { device: ${d.name}, value: ${d.text} }`)
 }
+/** One step for each frame, as long as the frame was, so it runs evenly at 60 and at 120 Hz. */
 function step(now, dt) {
+  const k = dt / 16.7, soft = .82 ** k
   for (const d of devices) {
     const h = home(d)
-    if (!d.held && !(d.rest > now)) { d.vx = (d.vx + (h.x - d.x) * .03) * .82; d.vy = (d.vy + (h.y + (calm || d.el.matches(':hover, :focus-visible') ? 0 : Math.sin(now / 1300 + d.n * 2) * 5) - d.y) * .03) * .82; d.x += d.vx; d.y += d.vy } else d.vx = d.vy = 0
+    if (!d.held && !(d.rest > now)) { d.vx = (d.vx + (h.x - d.x) * .03 * k) * soft; d.vy = (d.vy + (h.y + (calm || d.el.matches(':hover, :focus-visible') ? 0 : Math.sin(now / 1300 + d.n * 2) * 5) - d.y) * .03 * k) * soft; d.x += d.vx * k; d.y += d.vy * k } else d.vx = d.vy = 0
     if (!d.vein) continue
     const f = foot(d.letter), v = d.vein, far = span(d); d.grown = Math.min(1, d.grown + dt / 480)
     if (d.grown === 1 && far > reach(d)) { leave(d, false); continue }
     const end = { x: mix(f.x, d.x, d.grown), y: mix(f.y, d.y - 32, d.grown) }, long = Math.max(Math.hypot(end.x - f.x, end.y - f.y) * 1.02, rest(d) * 1.12 * d.grown) / (LINKS - 1)
-    for (const p of v) { const x = p.x, y = p.y; p.x += (p.x - p.px) * .94; p.y += (p.y - p.py) * .94 + .42; p.px = x; p.py = y }
-    for (let k = 0; k < 12; k++) {
+    const keep = .94 ** k * k / before
+    for (const p of v) { const x = p.x, y = p.y; p.x += (p.x - p.px) * keep; p.y += (p.y - p.py) * keep + .42 * k * k; p.px = x; p.py = y }
+    for (let n = 0; n < 12; n++) {
       Object.assign(v[0], { x: f.x, y: f.y }); Object.assign(v[LINKS - 1], end)
       for (let i = 1; i < LINKS; i++) { const a = v[i - 1], b = v[i], l = Math.hypot(b.x - a.x, b.y - a.y) || 1e-6, s = (l - long) / l / 2, x = (b.x - a.x) * s, y = (b.y - a.y) * s; a.x += x; a.y += y; b.x -= x; b.y -= y }
     }
@@ -68,18 +72,18 @@ function step(now, dt) {
     d.packets = d.packets.map(p => p + dt / 750).filter(p => p < 1 || void arrive(d))
   }
   if (!calm && Math.random() < dt / 1500 && drips.length < 7) drip(Math.floor(any(0, 5)))
-  for (const p of drips) { p.long += (p.full - p.long) * .02 * dt / 16; if (p.long > p.full * .93) { drops.push({ x: p.x, y: p.y + p.long, vx: 0, vy: 0, r: p.r }); p.gone = true } }
+  for (const p of drips) { p.long += (p.full - p.long) * .02 * k; if (p.long > p.full * .93) { drops.push({ x: p.x, y: p.y + p.long, vx: 0, vy: 0, r: p.r }); p.gone = true } }
   drips = drips.filter(p => !p.gone)
-  for (const p of drops) { p.vy += .32; p.x += p.vx; p.y += p.vy }
+  for (const p of drops) { p.vy += .32 * k; p.x += p.vx * k; p.y += p.vy * k }
   drops = drops.filter(p => p.y < H + 20)
-  beats = beats.map(b => b * .9)
+  before = k
 }
-function drip(i) { const f = foot(i); drips.push({ x: f.x + any(-.12, .12) * letters[i].offsetWidth, y: f.y - 3, long: 0, full: any(40, 150), r: any(3.5, 6.5) }) }
+function drip(i) { const f = foot(i); drips.push({ x: f.x + any(-.12, .12) * f.wide, y: f.y - 3, long: 0, full: any(40, 150), r: any(3.5, 6.5) }) }
 
 const at = (v, p) => { const k = p * (LINKS - 1), i = Math.min(LINKS - 2, Math.floor(k)); return [mix(v[i].x, v[i + 1].x, k - i), mix(v[i].y, v[i + 1].y, k - i)] }
 const ball = (x, y, r) => { c.beginPath(); c.arc(x, y, r, 0, 7); c.fill() }
 function paint(now) {
-  c.clearRect(0, 0, W, H); c.lineCap = c.lineJoin = 'round'
+  c.clearRect(0, top, W, H - top); c.lineCap = c.lineJoin = 'round'
   for (const d of devices) if (!d.vein) for (let i = 0; i < 3; i++) { const a = calm ? (i + 1) / 4 : (now / 2600 + d.n * .23 + i / 3) % 1; c.globalAlpha = (1 - a) ** 1.7 * .6; c.strokeStyle = RED; c.lineWidth = 2; c.beginPath(); c.arc(d.x, d.y, 32 + a * 70, 0, 7); c.stroke() }
   c.globalAlpha = 1
   for (const d of devices) if (d.vein) {
@@ -95,16 +99,17 @@ function paint(now) {
   for (const p of drips) { const e = p.y + p.long, w = p.r * .5; c.beginPath(); c.moveTo(p.x - p.r * 1.7, p.y); c.quadraticCurveTo(p.x - w, p.y + 3, p.x - w, p.y + Math.min(20, p.long)); c.lineTo(p.x - w * .8, e - p.r); c.lineTo(p.x + w * .8, e - p.r); c.lineTo(p.x + w, p.y + Math.min(20, p.long)); c.quadraticCurveTo(p.x + w, p.y + 3, p.x + p.r * 1.7, p.y); c.fill(); if (p.long > p.r) ball(p.x, e, p.r) }
   for (const p of drops) { c.beginPath(); c.moveTo(p.x, p.y - p.r * (1.6 + clamp(p.vy / 5, 0, 2))); c.quadraticCurveTo(p.x + p.r, p.y - p.r, p.x + p.r, p.y); c.arc(p.x, p.y, p.r, 0, Math.PI); c.quadraticCurveTo(p.x - p.r, p.y - p.r, p.x, p.y - p.r * (1.6 + clamp(p.vy / 5, 0, 2))); c.fill() }
   for (const d of devices) { d.el.style.transform = `translate(${d.x}px, ${d.y}px)`; const t = d.vein ? `${d.text && d.ready ? d.text + '\n' : ''}${signal(d)} dBm` : `${signal(d)} dBm`; const s = d.el.lastElementChild; if (s.textContent !== t) s.textContent = t }
-  letters.forEach((s, i) => (s.style.color = beats[i] > .05 ? `color-mix(in srgb, ${FLESH} ${Math.round(beats[i] * 70)}%, ${RED})` : ''))
 }
 function size() {
-  W = room.clientWidth; H = room.clientHeight; const r = Math.min(2, devicePixelRatio); canvas.width = W * r; canvas.height = H * r; c.setTransform(r, 0, 0, r, 0, 0)
+  W = room.clientWidth; H = room.clientHeight; const r = Math.min(2, devicePixelRatio)
+  feet = letters.map((_, i) => measure(i)); top = Math.floor(feet[0].y) - 6 // nothing is drawn above the letters' feet
+  canvas.width = W * r; canvas.height = (H - top) * r; canvas.style.cssText = `top:${top}px;width:${W}px;height:${H - top}px`; c.setTransform(r, 0, 0, r, 0, -top * r)
   // The A and K of bleak stand where the E and D will be.
   const [a, k] = $$('h1 .old'), e = letters[3]; a.style.left = e.offsetLeft - e.offsetWidth * .06 + 'px'; k.style.left = e.offsetLeft + a.offsetWidth * .93 + 'px'; a.style.top = k.style.top = 0
 }
 word.addEventListener('click', () => { for (let i = 0; i < 9; i++) drip(i % 5) })
-let seen = false, last = 0, owed = 0
-function frame(now) { if (!seen) return; const dt = Math.min(50, now - last || 16); last = now; owed += dt; while (owed >= 16) { step(now, 16); owed -= 16 } paint(now); requestAnimationFrame(frame) }
+let seen = false, last = 0
+function frame(now) { if (!seen) return; const dt = Math.min(34, Math.max(4, now - last)); last = now; step(now, dt); paint(now); requestAnimationFrame(frame) }
 document.fonts.load('600 100px Title').finally(() => {
   size(); addEventListener('resize', size); for (const d of devices) Object.assign(d, home(d)), d.el.setAttribute('aria-pressed', 'false')
   if (!calm) document.body.classList.add('intro')

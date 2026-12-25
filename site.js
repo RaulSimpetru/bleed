@@ -119,16 +119,16 @@ document.fonts.load('600 100px Title').finally(() => {
 
 // ---- The race. Medians from the README, always against btleplug's better figure.
 const SPEED = {
-  macOS: ['btleplug 0.13.7, a simulated device, no radio. Medians of 7 runs.', ['CPU time for 40,000 packets', 429, 912, 'ms'], ['CPU time for 5 s at one packet per 9 ms', 56, 74, 'ms'], ['Delay of a packet', 25, 53, 'µs'], ['Memory', 6.2, 7.7, 'MB'], ['Program size', 557, 769, 'KB']],
-  Linux: ['btleplug 0.13.7, the real BlueZ with a virtual controller, on an emulated computer. Medians of 5 runs.', ['CPU time to find and connect', 27, 84, 'ms'], ['CPU time for 555 packets', 201, 371, 'ms'], ['CPU time for 4,000 packets', 1828, 2862, 'ms']],
-  Windows: ['btleplug 0.13.7, over real radio. Medians of 7 runs. Single runs differ by up to a factor of two, so CPU time is about equal.', ['CPU cycles for 555 packets', 939, 1146, 'M'], ['CPU cycles for 4,000 packets', 2306, 2530, 'M'], ['Memory', 15.3, 18.8, 'MB'], ['Program size', 540, 524, 'KB']],
-  Android: ['btleplug 0.13.7, Android 17’s emulator, no phone. Medians of 9 runs. With 4,000 packets the difference is no larger than between two sessions.', ['CPU time for 555 packets', 71, 90, 'ms'], ['CPU time for 4,000 packets', 185, 211, 'ms'], ['Library size', 755, 866, 'KB']],
+  macOS: ['btleplug 0.13.7 on a simulated device, without radio. Each value is the median of 7 runs.', ['CPU time for 40,000 packets', 429, 912, 'ms'], ['CPU time for 5 s at one packet per 9 ms', 56, 74, 'ms'], ['Delay of a packet', 25, 53, 'µs'], ['Memory', 6.2, 7.7, 'MB'], ['Program size', 557, 769, 'KB']],
+  Linux: ['btleplug 0.13.7 on an emulated computer, with the real BlueZ and a virtual controller. Each value is the median of 5 runs.', ['CPU time to find and connect', 27, 84, 'ms'], ['CPU time for 555 packets', 201, 371, 'ms'], ['CPU time for 4,000 packets', 1828, 2862, 'ms']],
+  Windows: ['btleplug 0.13.7 over real radio. Each value is the median of 7 runs. Single runs differ by a factor of up to 2. Thus the CPU time is about equal.', ['CPU cycles for 555 packets', 939, 1146, 'M'], ['CPU cycles for 4,000 packets', 2306, 2530, 'M'], ['Memory', 15.3, 18.8, 'MB'], ['Program size', 540, 524, 'KB']],
+  Android: ['btleplug 0.13.7 on the Android 17 emulator, without a phone. Each value is the median of 9 runs. With 4,000 packets, the difference is not larger than the difference between two sessions.', ['CPU time for 555 packets', 71, 90, 'ms'], ['CPU time for 4,000 packets', 185, 211, 'ms'], ['Library size', 755, 866, 'KB']],
 }
 const tabs = $('[role=tablist]'), bars = $('#bars')
 function show(name) {
   for (const t of tabs.children) { const on = t.textContent === name; t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1; if (on) bars.setAttribute('aria-labelledby', t.id) }
   const [note, ...rows] = SPEED[name]
-  bars.innerHTML = `<p>Against ${note}</p>` + rows.map(([what, us, them, unit]) => { const n = x => x.toLocaleString('en') + ' ' + unit, m = Math.max(us, them); return `<div class="race"><h3>${what}</h3><span>bleed</span><i style="--part:${us / m}">${n(us)}</i><span>btleplug</span><i class="them" style="--part:${them / m}">${n(them)}</i></div>` }).join('')
+  bars.innerHTML = `<p>Compared with ${note}</p>` + rows.map(([what, us, them, unit]) => { const n = x => x.toLocaleString('en') + ' ' + unit, m = Math.max(us, them); return `<div class="race"><h3>${what}</h3><span>bleed</span><i style="--part:${us / m}">${n(us)}</i><span>btleplug</span><i class="them" style="--part:${them / m}">${n(them)}</i></div>` }).join('')
 }
 for (const name in SPEED) { const t = document.createElement('button'); Object.assign(t, { type: 'button', id: 'tab-' + name, textContent: name, onclick: () => show(name) }); t.setAttribute('role', 'tab'); t.setAttribute('aria-controls', 'bars'); tabs.append(t) }
 tabs.addEventListener('keydown', e => { const k = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (!k) return; const all = [...tabs.children], t = all.at((all.indexOf(document.activeElement) + k) % all.length); show(t.textContent); t.focus() })

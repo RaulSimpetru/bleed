@@ -9,7 +9,7 @@
 </div>
 
 > [!WARNING]
-> **bleed is new, and so is Blood.** No Android phone and no real Linux radio has run it yet, and on macOS only scanning was tried over real radio. The rest ran against simulated devices. [What has been tried](docs/systems.md#what-has-been-tried) has the details.
+> **bleed is new, and so is Blood.** Only Windows has been tested over real radio. On macOS that was only scanning, and Linux and Android have only run against simulated devices, no phone yet. [What has been tried](docs/systems.md#what-has-been-tried) has the details.
 
 bleed finds Bluetooth Low Energy devices, connects to them, and reads and writes their data. It does what [bleak](https://github.com/hbldh/bleak) does for Python, in [Blood](https://github.com/anomalyco/blood).
 

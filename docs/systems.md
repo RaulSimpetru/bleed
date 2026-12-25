@@ -1,44 +1,69 @@
 # macOS, Windows, Linux and Android
 
-## What has been tried
+## Test results
 
-| | real radio | simulated |
+| | Real radio | Simulated device |
 |---|---|---|
-| macOS 27 | finding, connecting, reading, writing, refused writes, streaming, the signal, disconnecting, a lost link and a new pairing, with a phone as the device | everything |
-| Windows 11 | everything but `pair`, `unpair`, `read_where` and Bluetooth being turned off | |
-| Linux | | everything but `read_where`, with the real BlueZ 5.82 and a virtual controller |
-| Android 17 | the same, on one phone, with a Mac as the device; `pair` only with a Mac that was paired already, because a Mac refuses requests for a new pairing | Android 17's emulator, which has the real Bluetooth system and a virtual radio: connecting, reading, writing, streaming, `pair`, a lost link, and Bluetooth turned off and on. The code for Android before 13 only on desktop Java, with stand-ins for Android's classes |
+| macOS 27 | Find, connect, read, write, refused write, stream, signal, disconnect, lost connection, new pairing. A phone was the device | Everything |
+| Windows 11 | Everything except `pair`, `unpair`, `read_where` and Bluetooth off. A Mac was the device | Nothing |
+| Linux | Nothing | Everything except `read_where`, with the real BlueZ 5.82 and a virtual controller |
+| Android 17 | The same as on macOS, except a new pairing. One phone, with a Mac as the device. A Mac refuses a new pairing, so `pair` ran only with a Mac that was already paired | Connect, read, write, stream, `pair`, lost connection, Bluetooth off and on. This was the Android 17 emulator, which has the real Bluetooth system and a virtual radio |
 
-- On the Android emulator packets went missing while every core was kept busy: 35 to 129 of about 2,200 per run in one session, 74 to 1,420 in another. Android's log shows it throwing away broken pieces from the virtual radio, and whatever it handed to the app reached the program. btleplug lost about as many of a faster stream there. With the emulator otherwise idle nothing was lost. A real phone lost none of 5,579, but it was not kept busy.
-- Missing from bleak: passive scanning, choosing between several adapters, and Linux's `AcquireNotify` and scan filters other than services.
-- On macOS every device seen stays in memory until the program ends.
-- Acting as a peripheral is missing, as in bleak.
+The code for Android 12 and earlier ran only on desktop Java, with replacements for the Android classes.
 
-## Where the systems differ
+### Lost packets on Android
 
-- **`id`** is the Bluetooth address on Windows, Linux and Android, and this Mac's own identifier on macOS.
-- **Windows** denies a program access for some 10 s to what another one, that ended without `disconnect`, had open. `connect` waits up to 12 s for it. A service that stays closed has `denied` set.
-- **Linux** keeps a device connected when a program ends without `disconnect`, and a connected device does not advertise. So a scan finds connected devices too, without a signal (bleak's does not). `disconnect` takes 2 s, because BlueZ waits that long.
-- **Linux**: `pair` works without a desktop, because the library answers BlueZ's question about a pairing without a code itself. bleak 3.1.0 fails there with `AuthenticationFailed`.
-- **Linux**: a value that you read from a characteristic you are subscribed to also arrives as a `Notified` event, as in bleak.
-- **Android** allows an app five scans in 30 s. Another one fails and says how long to wait; without this check older Androids would just find nothing.
-- **Android** may show its user a question when a device pairs.
-- **Android** does not tell the handles of descriptors. As in bleak, they are counted on from their characteristic's.
+- On the emulator, packets were lost when all CPU cores were busy. In one session, each run lost 35 to 129 of approximately 2,200 packets. In a different session, each run lost 74 to 1,420.
+- The log of Android shows that Android discarded damaged data from the virtual radio. The program received all packets that Android gave to the app.
+- With a faster stream on the same emulator, btleplug lost approximately the same number of packets.
+- When the emulator was not busy, no packets were lost.
+- A real phone received all 5,579 packets of a test. The phone was not busy during this test.
+
+## Limits
+
+- bleed cannot do a passive scan. It cannot select one of several Bluetooth adapters.
+- On Linux, bleed does not have `AcquireNotify`. Its scan filters accept only services.
+- On macOS, the library keeps each device that it finds in memory until the program ends.
+- bleed cannot make your computer act as a Bluetooth device. bleak also cannot do this.
+
+## Differences between the systems
+
+### All systems
+
+- **`id`** is the Bluetooth address on Windows, Linux and Android. On macOS, it is an identifier that only this Mac uses.
+
+### Windows
+
+- If a program ends without `disconnect`, Windows refuses access to its open services for approximately 10 s. `connect` waits up to 12 s for this access. If a service stays closed, its `denied` field is set.
+
+### Linux
+
+- If a program ends without `disconnect`, Linux keeps the device connected. A connected device does not advertise. Thus a scan also gives you connected devices, without a signal value. A scan with bleak does not.
+- `disconnect` takes 2 s, because BlueZ waits for that time.
+- `pair` works without a desktop. If the pairing does not need a code, the library answers the question from BlueZ. bleak 3.1.0 fails here with `AuthenticationFailed`.
+- If you read a characteristic that you subscribed to, the value also arrives as a `Notified` event. bleak does the same.
+
+### Android
+
+- An app can start five scans in 30 s. The next scan fails, and the error tells you how long to wait. Without this check, older Android versions find no devices and give no error.
+- When a device pairs, Android can show a question to the user.
+- Android does not give the handles of descriptors. The library counts them from the handle of the characteristic. bleak does the same.
 
 ## In an Android app
 
-1. Copy [`java/blood/bleed/Ble.java`](../java/blood/bleed/Ble.java) into the app. If the app is minified, keep it: `-keep class blood.bleed.Ble { *; }`.
-2. Ask the user for `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT` (before Android 12: `ACCESS_FINE_LOCATION`). Without them `open` fails `NotAllowed`.
-3. Set `blood.bleed.Ble.context = getApplicationContext()` and load the Blood library: `blood build PKG --target android-arm64 --emit cdylib -o libNAME.so`.
-4. Call it from a thread of your own, not the main one.
+1. Copy [`java/blood/bleed/Ble.java`](../java/blood/bleed/Ble.java) into the app. If you minify the app, keep this class: `-keep class blood.bleed.Ble { *; }`.
+2. Ask the user for `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT`. Before Android 12, ask for `ACCESS_FINE_LOCATION`. Without these permissions, `open` fails with `NotAllowed`.
+3. Set `blood.bleed.Ble.context = getApplicationContext()`.
+4. Build the Blood library with `blood build PKG --target android-arm64 --emit cdylib -o libNAME.so`, and load it.
+5. Call the library from your own thread, not from the main thread.
 
-Blood builds for Android 9 and later, on 64-bit ARM.
+Blood builds for Android 9 and later on 64-bit ARM.
 
 ## Tests
 
-`blood test` checks the parts without Bluetooth. The tests against devices are in the app that this library was written for, not here:
+`blood test` checks the parts that do not use Bluetooth. The tests with devices are not in this repository. They are in the app that we wrote this library for.
 
-- **macOS**: every call of the library, against a simulated device put in Core Bluetooth's place; and over real radio, with an Android phone as the device.
-- **Windows**: over real radio, with a Mac as the device.
-- **Linux**: a small Debian with the real BlueZ and a virtual controller, in a container. bleak's own integration tests pass in the same kind of machine.
-- **Android**: an app on a phone, over real radio, with a Mac as the device; and on the emulator, with a simulated device on its virtual radio; `pair`, a lost link and turning Bluetooth off were tried by hand there. The same also runs on desktop Java against stand-ins for Android's classes, which shows that the parts fit together, not what a phone does.
+- **macOS**: One test calls all functions of the library. A simulated device replaces Core Bluetooth. A second test runs over real radio, with an Android phone as the device.
+- **Windows**: The test runs over real radio, with a Mac as the device.
+- **Linux**: The test runs in a container with a small Debian system, the real BlueZ and a virtual controller. The integration tests of bleak pass in the same type of system.
+- **Android**: The test app runs on a phone over real radio, with a Mac as the device. It also runs on the emulator, with a simulated device on the virtual radio. We tested `pair`, a lost connection and Bluetooth off by hand on the emulator. The app also runs on desktop Java, with replacements for the Android classes. That test shows only that the parts work together. It does not show what a phone does.

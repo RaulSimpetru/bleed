@@ -4,26 +4,27 @@
 
 **Bluetooth Low Energy for Blood.**
 
-[Website and film](https://simpetru.com/bleed/) · [Get started](#get-started) · [Examples](#examples) · [Coming from bleak](docs/bleak.md)
+[Website and film](https://simpetru.com/bleed/) · [Get started](#get-started) · [Examples](#examples) · [If you know bleak](docs/bleak.md)
 
 </div>
 
 https://github.com/user-attachments/assets/4d4ed75e-187e-4444-9e0d-9215d9dae0db
 
 > [!WARNING]
-> **bleed is new, and so is Blood.** macOS, Windows and Android have been tested over real radio, each with one computer or phone. Linux has only run against a simulated device. [What has been tried](docs/systems.md#what-has-been-tried) has the details.
+> **bleed and Blood are new.** bleed passed tests over real radio on macOS, Windows and Android, with one computer or phone for each system. On Linux, it ran only with a simulated device. See the [test results](docs/systems.md#test-results).
 
-bleed finds Bluetooth Low Energy devices, connects to them, and reads and writes their data. It does what [bleak](https://github.com/hbldh/bleak) does for Python, in [Blood](https://github.com/anomalyco/blood).
+bleed finds Bluetooth Low Energy devices, connects to them, and reads and writes their data. It is a version of Python's [bleak](https://github.com/hbldh/bleak) for [Blood](https://github.com/anomalyco/blood).
 
-- **One library, four systems.** The same calls work on macOS, Windows, Linux and Android.
-- **No callbacks to write.** Calls wait for their answer, up to a time you give. Everything a device sends on its own comes from `next`.
-- **Late answers stay apart.** If a request times out, the next one like it first waits for the old answer, so it never gets the wrong one.
-- **Light.** On a Mac, 40,000 packets from a simulated device took 429 ms of CPU time. Rust's btleplug took 912 ms. On Windows the two are about equal. [All measurements](docs/speed.md)
-- **Little underneath.** It calls Core Bluetooth and WinRT directly and speaks D-Bus to BlueZ by itself. There is one short C file each for Windows and Android, and one Java class for Android.
+- The same calls work on macOS, Windows, Linux and Android.
+- Each call waits for its answer. You set the maximum time.
+- You do not write callbacks. `next` gives you everything that a device sends without a request.
+- If a request times out, the next request of the same type waits for the old answer first. Thus it does not get the wrong answer.
+- On a Mac, bleed used 429 ms of CPU time for 40,000 packets from a simulated device. Rust's btleplug used 912 ms. On Windows, the two are about equal. [All measurements](docs/speed.md)
+- bleed calls Core Bluetooth and WinRT directly. On Linux, it sends D-Bus messages to BlueZ without a D-Bus library. Windows and Android each use one short C file. Android also uses one Java class.
 
 ## Get started
 
-You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22. Run these commands in a terminal:
+You must have [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22. Run these commands in a terminal:
 
 ```sh
 blood new hello && cd hello
@@ -32,7 +33,7 @@ blood pkg add github:RaulSimpetru/bleed@v0.6.2 --allow-ffi --caps=.Clock --caps=
     descriptors subscribed written value signal room happened)
 ```
 
-Then replace `main.blood` with this, and run `blood run`:
+Replace the contents of `main.blood` with this code. Then run `blood run`.
 
 ```rust
 namespace hello
@@ -54,12 +55,12 @@ fn nearby() needs { bleed.System, std.sys.Stdio } fails { bleed.BleError } {
 }
 ```
 
-macOS asks once whether your terminal may use Bluetooth.
+macOS asks you one time if your terminal can use Bluetooth. Allow it.
 
 <details>
-<summary>What the install command allows, and how to write it by hand</summary>
+<summary>Permissions in the install command, and how to write them by hand</summary>
 
-Blood gives a package from Git nothing by default. bleed needs C functions, the clock, sockets for D-Bus, one environment variable (`DBUS_SYSTEM_BUS_ADDRESS`) and its callbacks. In `package.blood`:
+By default, Blood gives no permissions to a package from Git. bleed needs C functions, the clock, sockets for D-Bus, one environment variable (`DBUS_SYSTEM_BUS_ADDRESS`) and its callbacks. Put this text in `package.blood`:
 
 ```blood
 deps: [Dep { name: "bleed", source: .Git { url: "https://github.com/RaulSimpetru/bleed", tag: "v0.6.2" }, caps: [.Clock, .Net, .Env], allow_ffi: true, allow_callbacks: [
@@ -67,20 +68,20 @@ deps: [Dep { name: "bleed", source: .Git { url: "https://github.com/RaulSimpetru
     "ble_descriptors", "ble_subscribed", "ble_written", "ble_value", "ble_signal", "ble_room", "ble_happened"] }]
 ```
 
-From a folder in your workspace, `Dep { name: "bleed", source: .Path { path: "../bleed" }, allow_ffi: true }` is enough.
+If bleed is a folder in your workspace, this text is sufficient: `Dep { name: "bleed", source: .Path { path: "../bleed" }, allow_ffi: true }`.
 
 </details>
 
 | System | Uses | Needs |
 |---|---|---|
 | macOS | Core Bluetooth | Permission for the terminal or the app |
-| Windows 11 | WinRT | Nothing more |
+| Windows 11 | WinRT | Nothing |
 | Linux | BlueZ, over D-Bus | A running `bluetoothd` |
 | Android 9 or later, 64-bit ARM | `android.bluetooth` | [One Java class and two permissions](docs/systems.md#in-an-android-app) |
 
 ## Examples
 
-Paste an example at the end of `main.blood` in the `hello` project.
+Put an example at the end of `main.blood` in the `hello` project.
 
 ### Read a value
 
@@ -98,9 +99,9 @@ fn battery(name: str) -> u8 needs { bleed.System } fails { bleed.BleError } {
 }
 ```
 
-### Follow a heart rate
+### Monitor a heart rate
 
-After `subscribe`, every value arrives from `next`. So does a lost connection.
+After you call `subscribe`, `next` gives you each value. It also tells you if the connection breaks.
 
 ```rust
 fn watch(mut b: bleed.Ble, strap: bleed.Device) needs { bleed.System, std.sys.Stdio } fails { bleed.BleError } {
@@ -117,7 +118,7 @@ fn watch(mut b: bleed.Ble, strap: bleed.Device) needs { bleed.System, std.sys.St
 
 ### Write a value
 
-`write` waits until the device confirms it. `write_unconfirmed` is faster and only waits for room.
+`write` waits until the device confirms the value. `write_unconfirmed` is faster. It waits only until there is room for the value.
 
 ```rust
 fn switch_on(mut b: bleed.Ble, lamp: bleed.Device) needs { bleed.System } fails { bleed.BleError } {
@@ -130,15 +131,15 @@ fn switch_on(mut b: bleed.Ble, lamp: bleed.Device) needs { bleed.System } fails 
 
 | File | Contents |
 |---|---|
-| [`docs/bleak.md`](docs/bleak.md) | Every call of bleak and its name here, and what is missing |
-| [`docs/systems.md`](docs/systems.md) | What has been tried, where the systems differ, how to use it in an Android app |
-| [`docs/speed.md`](docs/speed.md) | Measurements against btleplug on all four systems |
-| [`DESIGN.md`](DESIGN.md) | Why it is built this way |
-| [`bleed.blood`](bleed.blood) | The library's public calls |
+| [`docs/bleak.md`](docs/bleak.md) | All calls of bleak, their names in bleed, and the missing calls |
+| [`docs/systems.md`](docs/systems.md) | Test results, differences between the systems, and use in an Android app |
+| [`docs/speed.md`](docs/speed.md) | Measurements of bleed and btleplug on all four systems |
+| [`DESIGN.md`](DESIGN.md) | The reasons for the design |
+| [`bleed.blood`](bleed.blood) | The public calls of the library |
 | [`cocoa.blood`](cocoa.blood), [`windows.blood`](windows.blood), [`linux.blood`](linux.blood), [`android.blood`](android.blood) | One file for each system |
 
 ## Issues and license
 
-Reports from real devices help most, above all from Linux computers. Write an [issue](https://github.com/RaulSimpetru/bleed/issues) with the system, the device and what happened.
+Reports from real devices help most, especially from Linux computers. Write an [issue](https://github.com/RaulSimpetru/bleed/issues). Give the system, the device and what happened.
 
-bleed is [MIT licensed](LICENSE). Parts come from bleak, © 2020 Henrik Blidh, [also MIT](LICENSE-bleak). It is not made by the authors of Blood, bleak or btleplug.
+bleed has the [MIT license](LICENSE). Some parts come from bleak, © 2020 Henrik Blidh, which [also has the MIT license](LICENSE-bleak). The authors of Blood, bleak and btleplug did not make bleed.

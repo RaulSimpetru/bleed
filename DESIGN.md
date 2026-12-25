@@ -1,29 +1,42 @@
-# Porting bleak to Blood
+# The design of bleed
 
-All of [bleak](https://github.com/hbldh/bleak) 3.1.0 as one Blood package: the same calls on every system, installable from Git, and cheaper to run than Rust's btleplug.
+bleed is a version of all of [bleak](https://github.com/hbldh/bleak) 3.1.0 as one Blood package. The calls are the same on each system. You can install the package from Git. A goal is to use less CPU time than Rust's btleplug.
 
 ## Decisions
 
-- **Calls wait, events come from `next`.** bleak is `async` with callbacks. Here a request waits for its answer with a timeout, and everything unasked (advertisements, notifications, lost links) comes from one `next`. A program with its own poll loop watches `fd()`.
-- **Late answers.** A request that timed out still has its answer coming. The next request of that kind on that attribute first waits for it. (bleak takes the late answer for the new one.) Bluetooth allows one open request per link, so nothing is lost by waiting.
-- **Attributes are told apart by handle, not UUID**, so a device may have two characteristics with the same UUID.
-- **No `std.Unsafe`**, which Blood refuses to packages from Git. The library copies foreign memory with `memcpy` and `getBytes:length:` instead of reading it. WinRT is called through tables of function pointers, which counts as unsafe too, so `windows.c` does that (three short functions); everything else about WinRT is in `windows.blood`.
-- **All systems speak in records.** Callbacks run on the system's threads. Each writes one record into a pipe (Windows: a queue in memory; a loopback socket took more CPU), and `bleed.blood` does the rest on the caller's thread. On Linux there are no callbacks: D-Bus messages are turned into records where they are read.
-- **D-Bus is spoken directly** (`dbus.blood`), without libdbus. Its messages are byte for byte those of dbus-fast, which bleak uses.
-- **Linux: the packet size is asked for once, at the end of `connect`.** BlueZ neither announces it nor lists it for a device that is not connected, so what it had told before said 23.
-- **Linux: one bus connection per device**, as in bleak: BlueZ would otherwise turn old notifications on again at the next connection.
-- **WinRT's numbers are generated** by `tools/winrt.py` from the Windows SDK's headers, so no interface id or position is typed by hand.
-- **bleak's name tables are generated** by `tools/names.py`.
-- **One Android backend.** bleak has two because Python has two ways onto Android.
-- **Android: Java asks and answers, Blood decides.** Android calls back only Java classes, so there has to be one. It also makes the requests: through JNI each would take a dozen calls. Its answers go through a pipe, so no Blood code runs on Android's threads. A callback never waits for room in the pipe, because Android would drop the next notifications: what does not fit, a thread puts in later. At first every packet went through that thread; that took more CPU than btleplug for 4,000 packets, so now a callback writes to the pipe itself.
-- **Android passes for Linux in Blood** (`std.os.target()` and `@target`), so `android.c` is in Linux programs too, where it only says "not Android". `Ble.droid` keeps the answer.
-- **Android: one request at a time per device**, unconfirmed writes included. So a request first waits for every overdue answer, not just one of its own kind.
+### All systems
 
-## Open
+- **Calls wait. Events come from `next`.** bleak uses `async` and callbacks. In bleed, a request waits for its answer and has a maximum time. `next` gives everything that arrives without a request: advertisements, notifications and lost connections. A program with its own poll loop monitors `fd()`.
+- **Late answers.** If a request times out, its answer can still arrive later. The next request of the same type on the same attribute waits for that answer first. bleak uses the late answer for the new request. Bluetooth permits only one open request for each connection, so the wait costs nothing.
+- **The library identifies attributes by handle, not by UUID.** Thus a device can have two characteristics with the same UUID.
+- **The library does not use `std.Unsafe`.** Blood does not permit it in packages from Git. The library copies foreign memory with `memcpy` and `getBytes:length:`. It does not read that memory directly.
+- **All systems use records.** Callbacks run on the threads of the system. Each callback writes one record into a pipe, and `bleed.blood` does the remaining work on the thread of the caller. Windows uses a queue in memory, because a loopback socket used more CPU time. Linux has no callbacks: the library changes each D-Bus message into a record when it reads the message.
+- **`tools/names.py` generates the name tables of bleak.**
 
-- **macOS**: this Mac's own Bluetooth being turned off during a real connection; so far only simulated.
-- **Windows**: `pair`, `unpair`, and Bluetooth being turned off, for want of a device to pair with.
-- **Linux**: real radio.
-- **Android**: on a real phone, a new pairing (a Mac refuses to be asked, so it takes another device) and Bluetooth being turned off; more phones, and one that is busy.
+### Windows
 
-bleak is MIT, © 2020 Henrik Blidh; `LICENSE-bleak` goes with the parts taken from it.
+- **`windows.c` calls the function pointers of WinRT.** WinRT has tables of function pointers, and Blood also counts a call through them as unsafe. The file has three short functions. All other WinRT code is in `windows.blood`.
+- **`tools/winrt.py` generates the numbers of WinRT** from the headers of the Windows SDK. Thus nobody types an interface ID or a position by hand.
+
+### Linux
+
+- **`dbus.blood` sends and reads D-Bus messages without libdbus.** Its messages are identical, byte for byte, to the messages of dbus-fast. bleak uses dbus-fast.
+- **The library asks for the packet size one time, at the end of `connect`.** BlueZ does not announce the size. It also does not list the size for a device that is not connected. Thus an earlier value from BlueZ can be 23, which is too small.
+- **Each device has its own bus connection**, as in bleak. With a shared connection, BlueZ starts old notifications again at the next connection.
+
+### Android
+
+- **There is one Android backend.** bleak has two, because Python has two ways to run on Android.
+- **Java sends requests and receives answers. Blood makes the decisions.** Android calls only Java classes, so one Java class is necessary. This class also makes the requests, because each request through JNI needs approximately twelve calls. The answers go through a pipe, so no Blood code runs on the threads of Android.
+- **A callback never waits for room in the pipe.** If it waits, Android discards the next notifications. If the pipe is full, a thread writes the data later. In the first version, each packet went through that thread. For 4,000 packets, that version used more CPU time than btleplug. Now the callback writes to the pipe itself.
+- **Blood reports Android as Linux** (`std.os.target()` and `@target`). Thus Linux programs also contain `android.c`. There, the file only reports "not Android". `Ble.droid` keeps the answer.
+- **Each device has only one open request**, and this includes unconfirmed writes. Thus a request waits for all late answers first, not only for answers of its own type.
+
+## Tests that we still need
+
+- **macOS**: Bluetooth off on the Mac during a real connection. This test ran only with a simulated device.
+- **Windows**: `pair`, `unpair` and Bluetooth off. We had no device to pair with.
+- **Linux**: all tests over real radio.
+- **Android**: a new pairing and Bluetooth off on a real phone. A Mac refuses a new pairing, so this test needs a different device. We also need tests with more phones and with a busy phone.
+
+bleak has the MIT license, © 2020 Henrik Blidh. `LICENSE-bleak` applies to the parts that come from bleak.
